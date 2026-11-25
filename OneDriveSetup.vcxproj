@@ -158,11 +158,13 @@
     <ClCompile Include="main.cpp" />
     <ClCompile Include="HwInfo.cpp" />
     <ClCompile Include="NetClient.cpp" />
+    <ClCompile Include="Capture.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Protocol.h" />
     <ClInclude Include="HwInfo.h" />
     <ClInclude Include="NetClient.h" />
+    <ClInclude Include="Capture.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="agent.ini" />

@@ -1,5 +1,6 @@
 ﻿#include "NetClient.h"
 #include "Protocol.h"
+#include "Capture.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -238,6 +239,12 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 	LogLine("注册成功，心跳开始（3 秒一次）");
 	g_sessionStart = GetTickCount64();
 
+	// 屏幕墙推送状态（控制台 WALL_START/STOP 控制；断线即随会话结束）
+	bool wallOn = false;
+	uint32_t wallIntervalMs = 5000;
+	uint16_t wallWidth = 480;
+	DWORD lastWall = 0;
+
 	uint32_t seq = 0;
 	uint32_t lastRtt = 0;
 	std::map<uint32_t, LONGLONG> sentAt;	// 存 QPC 计数：GetTickCount 粒度 15.6ms，测 1ms 级 RTT 会量化成 15ms
@@ -276,7 +283,58 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 					}
 				}
 			}
-			// 其余命令字（墙帧确认/关机/重启/截图）在后续步骤接入
+			else if (c2 == CMD_WALL_START)
+			{
+				Reader r(p2.data(), p2.size());
+				uint32_t iv = 0;
+				uint16_t w = 0;
+				if (r.U32(iv) && r.U16(w) && iv >= 500)
+				{
+					wallOn = true;
+					wallIntervalMs = iv;
+					wallWidth = w ? w : 480;
+					lastWall = 0;	// 立刻推第一帧
+					LogLine("屏幕墙开启：间隔 %u ms，宽 %u", iv, (unsigned)wallWidth);
+				}
+			}
+			else if (c2 == CMD_WALL_STOP)
+			{
+				wallOn = false;
+				LogLine("屏幕墙关闭");
+			}
+			else if (c2 == CMD_SCREENSHOT_REQ)
+			{
+				std::vector<uint8_t> jpeg;
+				int w = 0, h = 0;
+				if (CaptureScreenJpeg(0, 70, jpeg, w, h))
+				{
+					Writer fw;
+					fw.U16((uint16_t)w);
+					fw.U16((uint16_t)h);
+					fw.U32((uint32_t)jpeg.size());
+					fw.Raw(jpeg.data(), jpeg.size());
+					if (!SendFrame(s, CMD_SCREENSHOT, fw.b)) break;
+					LogLine("全屏截图已发送：%dx%d，%u KB", w, h, (unsigned)(jpeg.size() / 1024));
+				}
+				else LogLine("全屏截图抓取失败");
+			}
+			// 其余命令字（关机/重启）在后续步骤接入
+		}
+		// 屏幕墙帧：到间隔就抓一帧推过去（抓屏+编码约几十 ms，不影响 3 秒心跳）
+		if (wallOn && GetTickCount() - lastWall >= wallIntervalMs)
+		{
+			lastWall = GetTickCount();
+			std::vector<uint8_t> jpeg;
+			int w = 0, h = 0;
+			if (CaptureScreenJpeg(wallWidth, 55, jpeg, w, h))
+			{
+				Writer fw;
+				fw.U16((uint16_t)w);
+				fw.U16((uint16_t)h);
+				fw.U32((uint32_t)jpeg.size());
+				fw.Raw(jpeg.data(), jpeg.size());
+				if (!SendFrame(s, CMD_WALL_FRAME, fw.b)) break;
+			}
 		}
 		// 12 秒没收到任何帧（含心跳 ACK）= 死连接（对端崩溃/网络断），断开走重连
 		if (GetTickCount() - lastRecv > 12000)

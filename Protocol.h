@@ -15,9 +15,11 @@
 //   HELLO_ACK      控制->被控  u8 ok + str msg
 //   HEARTBEAT      被控->控制  u32 seq + u32 rtt_ms（上次往返） + u32 uptime_sec
 //   HEARTBEAT_ACK  控制->被控  u32 seq（原样回显，被控端据此算 RTT）
-//   WALL_FRAME     被控->控制  屏幕墙帧（下一步实现，先占命令字）
-//   SCREENSHOT_REQ 控制->被控  全屏截图请求（后续）
-//   SCREENSHOT     被控->控制  全屏截图（后续）
+//   WALL_FRAME     被控->控制  屏幕墙帧：u16 w + u16 h + u32 jpeg_len + jpeg 字节
+//   SCREENSHOT_REQ 控制->被控  全屏截图请求（空 payload）
+//   SCREENSHOT     被控->控制  全屏截图：格式同 WALL_FRAME（全分辨率原图）
+//   WALL_START     控制->被控  开始推墙帧：u32 interval_ms + u16 width（目标宽，高等比缩放）
+//   WALL_STOP      控制->被控  停止推墙帧（空 payload）
 //   REBOOT/SHUTDOWN 控制->被控 远程重启/关机（后续）
 //
 // HELLO payload 字段顺序（改顺序 = 改协议版本）：
@@ -59,6 +61,8 @@ enum Cmd : uint16_t
 	CMD_SCREENSHOT = 7,
 	CMD_REBOOT = 8,
 	CMD_SHUTDOWN = 9,
+	CMD_WALL_START = 10,
+	CMD_WALL_STOP = 11,
 };
 
 #pragma pack(push, 1)
