@@ -178,6 +178,11 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 		closesocket(s);
 		return;
 	}
+	// 小帧乒乓协议（心跳/控制）必须关 Nagle，否则与对端延迟 ACK 叠加出几十~上百 ms 假延迟
+	{
+		BOOL noDelay = TRUE;
+		setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
+	}
 	// 本地端地址 = 真正的局域网 IP（走对网卡的那张）
 	{
 		sockaddr_in local = {};
