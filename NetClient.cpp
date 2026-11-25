@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <cstdarg>
 #include <cstdio>
+#include <iterator>
 #include <map>
 
 #pragma comment(lib, "ws2_32.lib")

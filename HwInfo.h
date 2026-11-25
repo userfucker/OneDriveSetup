@@ -4,6 +4,7 @@
 // （svchost 已验证的取法，不走 WMI）；内存 = GlobalMemoryStatusEx；
 // 硬盘 = 固定磁盘（DRIVE_FIXED）逐盘：盘符 / SSD-HDD（ seek penalty 查询）/ 总容量 GB；
 // 指纹三分量分开哈希：MachineGuid、物理网卡 MAC、系统盘物理序列号（重装系统不变的身份锚）。
+#include <cstdint>
 #include <string>
 #include <vector>
 
