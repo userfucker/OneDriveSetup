@@ -2,9 +2,12 @@
 // 纯 Win32、无窗口：读同目录 agent.ini -> 采集硬件 -> 拨出连接控制端 -> HELLO 注册 -> 心跳。
 // 进程名 OneDriveSetup 是有意取的普通名字（部分游戏会扫描异常进程名）。
 #include <windows.h>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include "HwInfo.h"
 #include "NetClient.h"
+#include "Remote.h"
 
 static std::wstring ExeDir()
 {
@@ -44,8 +47,13 @@ static DWORD SafeCollect(HwInfo* hw)
 #endif
 }
 
-int main()
+int main(int argc, char** argv)
 {
+	// 远控子进程模式：主进程以 remote 子命令拉起；不走单实例/配置/硬件采集
+	if (argc >= 7 && strcmp(argv[1], "remote") == 0)
+		return RunRemoteChild(argv[2], atoi(argv[3]),
+			strtoul(argv[4], nullptr, 10), argv[5], argv[6]);
+
 	// 单实例（Local\ 作用域，普通用户与管理员各一份也无妨）
 	HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\OneDriveSetup_Agent");
 	if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)

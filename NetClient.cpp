@@ -179,6 +179,48 @@ static std::vector<uint8_t> BuildImageFrame(bool locked, int w, int h, const std
 	return fw.b;
 }
 
+// ---------- 远控子进程管理 ----------
+
+static void StopRemoteChild(HANDLE& proc)
+{
+	if (proc)
+	{
+		TerminateProcess(proc, 0);
+		CloseHandle(proc);
+		proc = nullptr;
+	}
+}
+
+static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& hw, uint16_t port)
+{
+	// 子进程回连地址 = 主连接的对端（控制台）IP
+	sockaddr_in peer = {};
+	int pl = sizeof(peer);
+	if (getpeername(s, (sockaddr*)&peer, &pl) != 0) return nullptr;
+	char ip[64] = {};
+	if (!InetNtopA(AF_INET, &peer.sin_addr, ip, sizeof(ip))) return nullptr;
+
+	wchar_t exe[MAX_PATH];
+	if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return nullptr;
+	wchar_t cmd[1024];
+	_snwprintf_s(cmd, _TRUNCATE, L"\"%s\" remote %S %u %lu %S %S",
+		exe, ip, (unsigned)port, GetCurrentProcessId(), cfg.code.c_str(), hw.fp.c_str());
+	STARTUPINFOW si{};
+	si.cb = sizeof(si);
+	si.dwFlags = STARTF_USESHOWWINDOW;
+	si.wShowWindow = SW_HIDE;
+	PROCESS_INFORMATION pi{};
+	if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+		nullptr, nullptr, &si, &pi))
+	{
+		LogLine("远控子进程拉起失败（err=%lu）", GetLastError());
+		return nullptr;
+	}
+	CloseHandle(pi.hThread);
+	LogLine("远控子进程已拉起：回连 %s:%u", ip, (unsigned)port);
+	return pi.hProcess;
+}
+
 // ---------- 一次会话：连接 -> HELLO -> 心跳循环；返回即断线，由外层重连 ----------
 
 static ULONGLONG g_sessionStart = 0;	// 本次会话建立时刻（用于判断是否曾健康）
@@ -256,6 +298,8 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 	uint32_t wallIntervalMs = 5000;
 	uint16_t wallWidth = 480;
 	DWORD lastWall = 0;
+	// 远控子进程（REMOTE_START 拉起；会话结束或 REMOTE_STOP 时回收）
+	HANDLE remoteProc = nullptr;
 
 	uint32_t seq = 0;
 	uint32_t lastRtt = 0;
@@ -334,6 +378,21 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 					else LogLine("全屏截图抓取失败");
 				}
 			}
+			else if (c2 == CMD_REMOTE_START)
+			{
+				Reader r(p2.data(), p2.size());
+				uint16_t port = 0;
+				if (r.U16(port) && port != 0)
+				{
+					StopRemoteChild(remoteProc);	// 已有旧会话先回收
+					remoteProc = StartRemoteChild(s, cfg, hw, port);
+				}
+			}
+			else if (c2 == CMD_REMOTE_STOP)
+			{
+				StopRemoteChild(remoteProc);
+				LogLine("远控会话结束（控制台下发停止）");
+			}
 			// 其余命令字（关机/重启）在后续步骤接入
 		}
 		// 屏幕墙帧：到间隔就抓一帧推过去（抓屏+编码约几十 ms，不影响 3 秒心跳）；
@@ -363,6 +422,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 			break;
 		}
 	}
+	StopRemoteChild(remoteProc);	// 主会话结束，远控子进程一并回收
 	LogLine("会话结束，准备重连");
 	closesocket(s);
 }

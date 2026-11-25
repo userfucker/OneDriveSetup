@@ -27,6 +27,9 @@
     <ClCompile Include="Capture.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="Remote.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Protocol.h">
@@ -39,6 +42,9 @@
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="Capture.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="Remote.h">
       <Filter>头文件</Filter>
     </ClInclude>
   </ItemGroup>
