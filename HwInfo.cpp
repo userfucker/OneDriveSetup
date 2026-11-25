@@ -1,4 +1,5 @@
 ﻿#include "HwInfo.h"
+#include "NetClient.h"	// LogLine（分步日志，定位采集死点用）
 
 #include <winsock2.h>	// 先于 iphlpapi.h：GetAdaptersAddresses 的声明依赖它（mingw 如此，MSVC 下此顺序亦安全）
 #include <windows.h>
@@ -112,11 +113,13 @@ static std::string FirstPhysicalMac()
 
 void CollectHwInfo(HwInfo& hw)
 {
+	LogLine("采集：开始");
 	// 主机名
 	wchar_t name[256] = {};
 	DWORD nlen = (DWORD)(sizeof(name) / sizeof(name[0]));
 	if (GetComputerNameW(name, &nlen)) hw.hostname = name;
 
+	LogLine("采集：主机名完成");
 	// CPU（注册表）
 	hw.cpu = RegReadString(HKEY_LOCAL_MACHINE,
 		L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString");
@@ -126,12 +129,14 @@ void CollectHwInfo(HwInfo& hw)
 	ms.dwLength = sizeof(ms);
 	if (GlobalMemoryStatusEx(&ms)) hw.memMB = (uint32_t)(ms.ullTotalPhys / (1024 * 1024));
 
+	LogLine("采集：CPU/内存完成");
 	// 主板（注册表 BIOS 键，svchost 验证过的取法）
 	hw.mbVendor = NormalizeMb(RegReadString(HKEY_LOCAL_MACHINE,
 		L"HARDWARE\\DESCRIPTION\\System\\BIOS", L"BaseBoardManufacturer"));
 	hw.mbProduct = NormalizeMb(RegReadString(HKEY_LOCAL_MACHINE,
 		L"HARDWARE\\DESCRIPTION\\System\\BIOS", L"BaseBoardProduct"));
 
+	LogLine("采集：主板完成");
 	// 硬盘（仅固定磁盘）+ 系统盘序列号
 	wchar_t sysDir[16] = {};
 	GetWindowsDirectoryW(sysDir, 16);
@@ -155,6 +160,7 @@ void CollectHwInfo(HwInfo& hw)
 		hw.disks.push_back(d);
 	}
 
+	LogLine("采集：硬盘完成（%d 块）", (int)hw.disks.size());
 	// 指纹三分量
 	std::wstring guid = RegReadString(HKEY_LOCAL_MACHINE,
 		L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid");
@@ -162,4 +168,5 @@ void CollectHwInfo(HwInfo& hw)
 	hw.fpMac = HashHex(FirstPhysicalMac());
 	if (hw.fpDisk.empty()) hw.fpDisk = HashHex(std::string());
 	hw.fp = HashHex(hw.fpGuid + "|" + hw.fpMac + "|" + hw.fpDisk);
+	LogLine("采集：全部完成");
 }

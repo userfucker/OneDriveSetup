@@ -30,9 +30,22 @@ static AgentConfig LoadConfig()
 	return cfg;
 }
 
+// SEH 兜底：硬件采集里任何一步触发系统异常（如访问违规）都不能把 agent 带走，
+// 记下异常码、以已采到的部分信息继续运行。单独成函数是因为 __try 所在函数
+// 不能有需要析构的 C++ 局部对象（C2712）。
+static DWORD SafeCollect(HwInfo* hw)
+{
+#ifdef _MSC_VER
+	__try { CollectHwInfo(*hw); return 0; }
+	__except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
+#else
+	CollectHwInfo(*hw);
+	return 0;
+#endif
+}
+
 int main()
 {
-	SetConsoleOutputCP(CP_UTF8);
 	// 单实例（Local\ 作用域，普通用户与管理员各一份也无妨）
 	HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\OneDriveSetup_Agent");
 	if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
@@ -45,7 +58,9 @@ int main()
 	LogLine("被控端启动：目标 %s:%d，设备标识 %s", cfg.host.c_str(), cfg.port, cfg.code.c_str());
 
 	HwInfo hw;
-	CollectHwInfo(hw);
+	DWORD exCode = SafeCollect(&hw);
+	if (exCode)
+		LogLine("硬件采集发生系统异常（code=0x%08lX），以部分信息继续运行", exCode);
 	LogLine("硬件：%s | %s | %d MB | 主板 %s %s | 磁盘 %d 块 | fp=%s",
 		WideToUtf8(hw.hostname).c_str(), WideToUtf8(hw.cpu).c_str(), hw.memMB,
 		WideToUtf8(hw.mbVendor).c_str(), WideToUtf8(hw.mbProduct).c_str(),

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <iterator>
 #include <map>
+#include <string>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -26,8 +27,20 @@ void LogLine(const char* fmt, ...)
 	GetLocalTime(&st);
 	char line[1200];
 	snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, msg);
-	fputs(line, stdout);
-	fflush(stdout);
+	// 控制台用 WriteConsoleW 输出：printf + UTF-8 代码页在 MSVC 运行时下会把中文写坏（乱码），
+	// 宽字符直写控制台不受代码页影响；日志文件仍存 UTF-8 原文。
+	{
+		int wn = MultiByteToWideChar(CP_UTF8, 0, line, -1, nullptr, 0);
+		if (wn > 0)
+		{
+			std::wstring w((size_t)wn, L'\0');
+			MultiByteToWideChar(CP_UTF8, 0, line, -1, &w[0], wn);
+			HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+			DWORD written = 0;
+			if (hOut && hOut != INVALID_HANDLE_VALUE)
+				WriteConsoleW(hOut, w.c_str(), (DWORD)w.size() - 1, &written, nullptr);
+		}
+	}
 	if (!g_logFile)
 	{
 		wchar_t path[MAX_PATH];
