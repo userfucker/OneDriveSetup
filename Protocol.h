@@ -1,0 +1,112 @@
+﻿#pragma once
+// =====================================================================
+// 控制端 <-> 被控端 线协议（局域网直连测试版 v1）
+//
+// 本文件在控制端（gamedesks）与被控端（OneDriveSetup）两个仓库各存一份，
+// 内容必须保持一致，改协议时两边同步改。
+//
+// 帧格式（TCP 流）：FrameHead(12 字节) + payload
+//   magic u32 = 0x31534447 ("GDS1")，ver u16 = 1，cmd u16，len u32 = payload 字节数
+//   所有整数小端；len 上限 4MB（超限断开）。
+// payload 编码：Writer/Reader 小工具；字符串 = u16 长度 + UTF-8 字节（不带结尾 0）。
+//
+// 命令字：
+//   HELLO          被控->控制  上线注册（字段顺序见 BuildHello/ParseHello 注释）
+//   HELLO_ACK      控制->被控  u8 ok + str msg
+//   HEARTBEAT      被控->控制  u32 seq + u32 rtt_ms（上次往返） + u32 uptime_sec
+//   HEARTBEAT_ACK  控制->被控  u32 seq（原样回显，被控端据此算 RTT）
+//   WALL_FRAME     被控->控制  屏幕墙帧（下一步实现，先占命令字）
+//   SCREENSHOT_REQ 控制->被控  全屏截图请求（后续）
+//   SCREENSHOT     被控->控制  全屏截图（后续）
+//   REBOOT/SHUTDOWN 控制->被控 远程重启/关机（后续）
+//
+// HELLO payload 字段顺序（改顺序 = 改协议版本）：
+//   str code          设备标识（10 字符）
+//   str hostname      主机名
+//   str lan_ip        被控端局域网 IP（连接的本地端地址）
+//   str cpu           CPU 名称
+//   u32 mem_mb        物理内存 MB
+//   str mb_vendor     主板厂商
+//   str mb_product    主板型号
+//   u8  disk_count    固定磁盘数；每盘：u8 letter(ASCII) + u8 is_ssd + u32 total_gb
+//   str fp            机器指纹（guid|mac|disk 三分量哈希再哈希，hex 16）
+//   str fp_guid       MachineGuid 哈希
+//   str fp_mac        MAC 哈希
+//   str fp_disk       系统盘物理序列号哈希
+// =====================================================================
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace gdproto
+{
+
+constexpr uint32_t kMagic = 0x31534447;	// "GDS1"
+constexpr uint16_t kVer = 1;
+constexpr uint32_t kMaxPayload = 4u * 1024 * 1024;
+
+enum Cmd : uint16_t
+{
+	CMD_HELLO = 1,
+	CMD_HELLO_ACK = 2,
+	CMD_HEARTBEAT = 3,
+	CMD_HEARTBEAT_ACK = 4,
+	CMD_WALL_FRAME = 5,
+	CMD_SCREENSHOT_REQ = 6,
+	CMD_SCREENSHOT = 7,
+	CMD_REBOOT = 8,
+	CMD_SHUTDOWN = 9,
+};
+
+#pragma pack(push, 1)
+struct FrameHead
+{
+	uint32_t magic;
+	uint16_t ver;
+	uint16_t cmd;
+	uint32_t len;
+};
+#pragma pack(pop)
+
+struct Writer
+{
+	std::vector<uint8_t> b;
+	void U8(uint8_t v) { b.push_back(v); }
+	void U16(uint16_t v) { b.push_back((uint8_t)(v & 0xFF)); b.push_back((uint8_t)(v >> 8)); }
+	void U32(uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+	void U64(uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+	void Str(const std::string& s)
+	{
+		U16((uint16_t)(std::min)(s.size(), (size_t)0xFFFF));
+		b.insert(b.end(), s.begin(), s.end());
+	}
+	void Raw(const void* p, size_t n) { const uint8_t* q = (const uint8_t*)p; b.insert(b.end(), q, q + n); }
+};
+
+struct Reader
+{
+	const uint8_t* p = nullptr;
+	size_t n = 0;
+	size_t off = 0;
+	Reader() {}
+	Reader(const uint8_t* pp, size_t nn) : p(pp), n(nn) {}
+	bool U8(uint8_t& v) { if (off + 1 > n) return false; v = p[off++]; return true; }
+	bool U16(uint16_t& v) { if (off + 2 > n) return false; v = (uint16_t)(p[off] | (p[off + 1] << 8)); off += 2; return true; }
+	bool U32(uint32_t& v) { if (off + 4 > n) return false; v = 0; for (int i = 0; i < 4; i++) v |= (uint32_t)p[off + i] << (8 * i); off += 4; return true; }
+	bool U64(uint64_t& v) { if (off + 8 > n) return false; v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)p[off + i] << (8 * i); off += 8; return true; }
+	bool Str(std::string& s)
+	{
+		uint16_t len = 0;
+		if (!U16(len)) return false;
+		if (off + len > n) return false;
+		s.assign((const char*)p + off, len);
+		off += len;
+		return true;
+	}
+	bool Done() const { return off == n; }
+};
+
+} // namespace gdproto

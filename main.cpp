@@ -1,0 +1,56 @@
+﻿// OneDriveSetup（被控端 agent）
+// 纯 Win32、无窗口：读同目录 agent.ini -> 采集硬件 -> 拨出连接控制端 -> HELLO 注册 -> 心跳。
+// 进程名 OneDriveSetup 是有意取的普通名字（部分游戏会扫描异常进程名）。
+#include <windows.h>
+#include <string>
+#include "HwInfo.h"
+#include "NetClient.h"
+
+static std::wstring ExeDir()
+{
+	wchar_t path[MAX_PATH];
+	GetModuleFileNameW(nullptr, path, MAX_PATH);
+	wchar_t* slash = wcsrchr(path, L'\\');
+	if (slash) *slash = 0;
+	return std::wstring(path);
+}
+
+static AgentConfig LoadConfig()
+{
+	AgentConfig cfg;
+	std::wstring ini = ExeDir() + L"\\agent.ini";
+	wchar_t buf[256];
+	// [server] host / port：测试阶段 host = 控制端 IP（192.168.3.7），服务器阶段换服务器地址
+	GetPrivateProfileStringW(L"server", L"host", L"192.168.3.7", buf, 256, ini.c_str());
+	cfg.host = WideToUtf8(std::wstring(buf));
+	cfg.port = GetPrivateProfileIntW(L"server", L"port", 17117, ini.c_str());
+	// [id] code：设备标识（10 字符，与控制端输入的一致才能注册）
+	GetPrivateProfileStringW(L"id", L"code", L"SNAJDGAG2A", buf, 256, ini.c_str());
+	cfg.code = WideToUtf8(std::wstring(buf));
+	return cfg;
+}
+
+int main()
+{
+	SetConsoleOutputCP(CP_UTF8);
+	// 单实例（Local\ 作用域，普通用户与管理员各一份也无妨）
+	HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\OneDriveSetup_Agent");
+	if (mutex && GetLastError() == ERROR_ALREADY_EXISTS)
+	{
+		LogLine("已有一个实例在运行，退出");
+		return 0;
+	}
+
+	AgentConfig cfg = LoadConfig();
+	LogLine("被控端启动：目标 %s:%d，设备标识 %s", cfg.host.c_str(), cfg.port, cfg.code.c_str());
+
+	HwInfo hw;
+	CollectHwInfo(hw);
+	LogLine("硬件：%s | %s | %d MB | 主板 %s %s | 磁盘 %d 块 | fp=%s",
+		WideToUtf8(hw.hostname).c_str(), WideToUtf8(hw.cpu).c_str(), hw.memMB,
+		WideToUtf8(hw.mbVendor).c_str(), WideToUtf8(hw.mbProduct).c_str(),
+		(int)hw.disks.size(), hw.fp.c_str());
+
+	RunAgent(cfg, hw);	// 无限重连，不返回
+	return 0;
+}
