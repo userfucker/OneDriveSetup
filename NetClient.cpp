@@ -8,16 +8,22 @@
 #include <cstdio>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <string>
 
 #pragma comment(lib, "ws2_32.lib")
 
 using namespace gdproto;
 
-static FILE* g_logFile = nullptr;
-
 void LogLine(const char* fmt, ...)
 {
+	// 多线程串行化：主线程和网络线程都会打日志，旧实现对 g_logFile 的
+	// 懒初始化无锁竞态、且整条文件链（wcscpy_s / _wfopen_s ccs=UTF-8 / fputs）
+	// 任一环节的参数校验失败都会触发 CRT 的 invalid parameter 致命异常
+	// （0xC0000417，实测崩在 fputs 行）。改为加锁 + 纯 Win32 文件 IO，
+	// 每次打开-追加-关闭，不保留跨调用的 FILE* 状态，整类问题一并消除。
+	static std::mutex logMutex;
+	std::lock_guard<std::mutex> lock(logMutex);
 	char msg[1024];
 	va_list ap;
 	va_start(ap, fmt);
@@ -26,7 +32,9 @@ void LogLine(const char* fmt, ...)
 	SYSTEMTIME st;
 	GetLocalTime(&st);
 	char line[1200];
-	snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, msg);
+	int lineLen = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, msg);
+	if (lineLen < 0) return;
+	if (lineLen >= (int)sizeof(line)) lineLen = (int)sizeof(line) - 1;
 	// 控制台用 WriteConsoleW 输出：printf + UTF-8 代码页在 MSVC 运行时下会把中文写坏（乱码），
 	// 宽字符直写控制台不受代码页影响；日志文件仍存 UTF-8 原文。
 	{
@@ -41,15 +49,26 @@ void LogLine(const char* fmt, ...)
 				WriteConsoleW(hOut, w.c_str(), (DWORD)w.size() - 1, &written, nullptr);
 		}
 	}
-	if (!g_logFile)
+	// 日志文件：exe 同目录 agent.log，UTF-8 原文追加
 	{
-		wchar_t path[MAX_PATH];
-		GetModuleFileNameW(nullptr, path, MAX_PATH);
-		wchar_t* slash = wcsrchr(path, L'\\');
-		if (slash) wcscpy_s(slash + 1, (size_t)(MAX_PATH - (slash + 1 - path)), L"agent.log");
-		_wfopen_s(&g_logFile, path, L"a, ccs=UTF-8");
+		wchar_t modPath[MAX_PATH];
+		if (GetModuleFileNameW(nullptr, modPath, MAX_PATH))
+		{
+			std::wstring path(modPath);
+			size_t slash = path.find_last_of(L'\\');
+			if (slash != std::wstring::npos) path.resize(slash + 1);
+			path += L"agent.log";
+			HANDLE hFile = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+				FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+				FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (hFile != INVALID_HANDLE_VALUE)
+			{
+				DWORD written = 0;
+				WriteFile(hFile, line, (DWORD)lineLen, &written, nullptr);
+				CloseHandle(hFile);
+			}
+		}
 	}
-	if (g_logFile) { fputs(line, g_logFile); fflush(g_logFile); }
 }
 
 // ---------- 帧 IO ----------
