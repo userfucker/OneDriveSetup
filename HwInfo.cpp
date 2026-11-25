@@ -1,5 +1,6 @@
 ﻿#include "HwInfo.h"
 
+#include <winsock2.h>	// 先于 iphlpapi.h：GetAdaptersAddresses 的声明依赖它（mingw 如此，MSVC 下此顺序亦安全）
 #include <windows.h>
 #include <iphlpapi.h>
 #include <winioctl.h>
