@@ -153,6 +153,19 @@ static std::vector<uint8_t> BuildHello(const AgentConfig& cfg, const HwInfo& hw)
 	return w.b;
 }
 
+// 高精度计时（测 RTT 用）：QPC 频率进程内取一次即可
+static LONGLONG QpcFreq()
+{
+	static LONGLONG f = [] { LARGE_INTEGER li; QueryPerformanceFrequency(&li); return li.QuadPart; }();
+	return f;
+}
+static LONGLONG QpcNow()
+{
+	LARGE_INTEGER li;
+	QueryPerformanceCounter(&li);
+	return li.QuadPart;
+}
+
 // ---------- 一次会话：连接 -> HELLO -> 心跳循环；返回即断线，由外层重连 ----------
 
 static ULONGLONG g_sessionStart = 0;	// 本次会话建立时刻（用于判断是否曾健康）
@@ -227,7 +240,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 
 	uint32_t seq = 0;
 	uint32_t lastRtt = 0;
-	std::map<uint32_t, DWORD> sentAt;
+	std::map<uint32_t, LONGLONG> sentAt;	// 存 QPC 计数：GetTickCount 粒度 15.6ms，测 1ms 级 RTT 会量化成 15ms
 	DWORD lastHb = 0;
 	DWORD lastRecv = GetTickCount();
 	while (true)
@@ -241,7 +254,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 			w.U32(lastRtt);
 			w.U32((uint32_t)((GetTickCount64() - startTick) / 1000));
 			if (!SendFrame(s, CMD_HEARTBEAT, w.b)) break;
-			sentAt[seq] = now;
+			sentAt[seq] = QpcNow();
 			lastHb = now;
 		}
 		uint16_t c2;
@@ -258,7 +271,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 					auto it = sentAt.find(ackSeq);
 					if (it != sentAt.end())
 					{
-						lastRtt = GetTickCount() - it->second;
+						lastRtt = (uint32_t)((QpcNow() - it->second) * 1000 / QpcFreq());
 						sentAt.erase(sentAt.begin(), std::next(it));
 					}
 				}
