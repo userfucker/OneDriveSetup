@@ -10,3 +10,7 @@
 #include <vector>
 
 bool CaptureScreenJpeg(int targetWidth, int quality, std::vector<uint8_t>& jpeg, int& outW, int& outH);
+
+// 当前输入桌面是否为锁屏/安全桌面（Winlogon 桌面）。打不开输入桌面时也按锁屏处理，
+// 避免把黑屏当真实画面发出去。
+bool IsScreenLocked();

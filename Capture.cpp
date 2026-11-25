@@ -41,6 +41,19 @@ bool GetJpegClsid(CLSID& clsid)
 
 } // namespace
 
+bool IsScreenLocked()
+{
+	HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+	if (!desk) return true;	// 安全桌面切换瞬间打不开，按锁屏处理
+	wchar_t name[128] = {};
+	DWORD needed = 0;
+	bool locked = false;
+	if (GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed))
+		locked = (wcscmp(name, L"Winlogon") == 0);
+	CloseDesktop(desk);
+	return locked;
+}
+
 bool CaptureScreenJpeg(int targetWidth, int quality, std::vector<uint8_t>& jpeg, int& outW, int& outH)
 {
 	jpeg.clear();

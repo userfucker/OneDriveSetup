@@ -15,9 +15,10 @@
 //   HELLO_ACK      控制->被控  u8 ok + str msg
 //   HEARTBEAT      被控->控制  u32 seq + u32 rtt_ms（上次往返） + u32 uptime_sec
 //   HEARTBEAT_ACK  控制->被控  u32 seq（原样回显，被控端据此算 RTT）
-//   WALL_FRAME     被控->控制  屏幕墙帧：u16 w + u16 h + u32 jpeg_len + jpeg 字节
+//   WALL_FRAME     被控->控制  屏幕墙帧：u8 flags + u16 w + u16 h + u32 jpeg_len + jpeg 字节
 //   SCREENSHOT_REQ 控制->被控  全屏截图请求（空 payload）
 //   SCREENSHOT     被控->控制  全屏截图：格式同 WALL_FRAME（全分辨率原图）
+//   图像帧 flags：bit0 = 锁屏（此时 jpeg_len = 0，w/h 为屏幕尺寸，无图像数据）
 //   WALL_START     控制->被控  开始推墙帧：u32 interval_ms + u16 width（目标宽，高等比缩放）
 //   WALL_STOP      控制->被控  停止推墙帧（空 payload）
 //   REBOOT/SHUTDOWN 控制->被控 远程重启/关机（后续）
@@ -47,7 +48,7 @@ namespace gdproto
 {
 
 constexpr uint32_t kMagic = 0x31534447;	// "GDS1"
-constexpr uint16_t kVer = 1;
+constexpr uint16_t kVer = 2;	// v2：图像帧 payload 首字节为 flags
 constexpr uint32_t kMaxPayload = 4u * 1024 * 1024;
 
 enum Cmd : uint16_t
