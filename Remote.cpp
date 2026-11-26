@@ -24,7 +24,14 @@ namespace
 {
 
 std::atomic<bool> g_exit{ false };
-std::atomic<int> g_fps{ 30 };	// 当前帧率上限（REMOTE_CFG 会话中可调：15/30/60）
+std::atomic<int> g_quality{ 0 };	// 画质档（REMOTE_CFG 会话中可调：0=流畅 1=原画质）
+
+// 画质档参数：抓帧目标宽（0=原生）、JPEG 质量、帧率上限（节流用，编码更慢时自然降帧）
+struct QualityParams { int width; int jpeg; int fpsCap; };
+QualityParams QParams()
+{
+	return (int)g_quality == 1 ? QualityParams{ 0, 85, 30 } : QualityParams{ 1024, 45, 60 };
+}
 std::atomic<int> g_mode{ 0 };	// 画面模式（0=全帧 1=脏块 2=H.264，会话中可热切换）
 
 // ---------- 帧 IO（与 NetClient 同款，本文件自带一份避免互相耦合） ----------
@@ -420,9 +427,9 @@ void InputLoop(SOCKET s)
 		else if (cmd == CMD_REMOTE_CFG)
 		{
 			Reader r(payload.data(), payload.size());
-			uint8_t f = 0, m = 0;
-			if (r.U8(f) && (f == 15 || f == 30 || f == 60)) g_fps = f;
-			if (r.U8(m) && m <= 2) g_mode = m;	// 旧控制台只发帧率时模式不变
+			uint8_t q = 0, m = 0;
+			if (r.U8(q) && q <= 1) g_quality = q;
+			if (r.U8(m) && m <= 2) g_mode = m;	// 旧控制台不带模式字段时模式不变
 		}
 	}
 	g_exit = true;	// 连接断了，通知主循环退出
@@ -431,13 +438,13 @@ void InputLoop(SOCKET s)
 } // namespace
 
 int RunRemoteChild(const char* host, int port, unsigned long parentPid,
-	const char* code, const char* fp, int fps, int mode)
+	const char* code, const char* fp, int quality, int mode)
 {
-	if (fps != 15 && fps != 30 && fps != 60) fps = 30;
+	if (quality < 0 || quality > 1) quality = 0;
 	if (mode < 0 || mode > 2) mode = 0;
-	g_fps = fps;
+	g_quality = quality;
 	g_mode = mode;
-	LogLine("远控子进程启动：回连 %s:%d（父进程 %lu，帧率 %d，模式 %d）", host, port, parentPid, fps, mode);
+	LogLine("远控子进程启动：回连 %s:%d（父进程 %lu，画质 %d，模式 %d）", host, port, parentPid, quality, mode);
 
 	WSADATA wsa;
 	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
@@ -473,7 +480,8 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 	DWORD lastSent = 0;
 	bool useDxgi = true;	// 首选 DXGI 桌面复制；不可用（PE/无 GPU）回退 GDI
 	int lastMode = -1;
-	bool forceKey = true;	// 脏块/H.264 的重同步点（开局、切模式、周期）
+	int lastQuality = -1;
+	bool forceKey = true;	// 脏块/H.264 的重同步点（开局、切模式/画质、周期）
 	int framesSinceKey = 0;
 	H264Encoder enc;
 	bool encReady = false, encDead = false, codecSent = false;
@@ -482,16 +490,19 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 		if (parent && WaitForSingleObject(parent, 0) == WAIT_OBJECT_0) break;	// 父进程已退出
 		DWORD t0 = GetTickCount();
 		int mode = (int)g_mode;
-		if (mode != lastMode)
+		int quality = (int)g_quality;
+		if (mode != lastMode || quality != lastQuality)
 		{
-			// 模式热切换：编码器状态全部重置，下一帧强制关键帧/全帧
+			// 模式/画质热切换：编码器状态全部重置（尺寸可能变），下一帧强制关键帧/全帧
 			lastMode = mode;
+			lastQuality = quality;
 			forceKey = true;
 			framesSinceKey = 0;
 			enc.Shutdown();
 			encReady = false;
 			codecSent = false;
 		}
+		QualityParams qp = QParams();
 		if (IsScreenLocked())
 		{
 			if (t0 - lastLockedSent >= 1000)
@@ -510,7 +521,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 			if (mode == 2 && !encDead)
 			{
 				RemoteFrameData fd;
-				if (CaptureRemoteDxgi(2, false, 1280, 60, fd))
+				if (CaptureRemoteDxgi(2, false, qp.width, qp.jpeg, fd))
 				{
 					if (fd.nv12Unsupported)
 					{
@@ -521,10 +532,10 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 					{
 						if (!encReady)
 						{
-							long long br = (long long)fd.fullW * fd.fullH * (int)g_fps / 10;
+							long long br = (long long)fd.fullW * fd.fullH * 30 / 10;
 							if (br < 2000000) br = 2000000;
 							if (br > 20000000) br = 20000000;
-							encReady = enc.Init(fd.fullW, fd.fullH, (int)g_fps, (int)br);
+							encReady = enc.Init(fd.fullW, fd.fullH, 30, (int)br);
 							if (!encReady)
 							{
 								encDead = true;
@@ -546,7 +557,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 							{
 								std::vector<uint8_t> bytes;
 								bool isKey = false;
-								bool wantKey = forceKey || framesSinceKey >= (int)g_fps * 3;
+								bool wantKey = forceKey || framesSinceKey >= 90;
 								if (enc.Encode(fd.nv12.data(), fd.nv12.size(), wantKey, bytes, isKey)
 									&& !bytes.empty())
 								{
@@ -570,7 +581,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 				// 全帧/脏块模式（或 H.264 已回退）：DXGI 取帧
 				int capMode = (mode == 1) ? 1 : 0;
 				RemoteFrameData fd;
-				if (CaptureRemoteDxgi(capMode, forceKey, 1280, 60, fd))
+				if (CaptureRemoteDxgi(capMode, forceKey, qp.width, qp.jpeg, fd))
 				{
 					if (fd.kind == 1)
 					{
@@ -589,7 +600,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 							connDead = true;
 						sent = true;
 						lastSent = t0;
-						if (++framesSinceKey >= (int)g_fps * 3) forceKey = true;	// 周期全帧防漂移
+						if (++framesSinceKey >= 90) forceKey = true;	// 周期全帧防漂移（约 3 秒）
 					}
 				}
 				else if (DxgiCaptureDead()) useDxgi = false;
@@ -600,7 +611,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 		{
 			std::vector<uint8_t> jpeg;
 			int w = 0, h = 0;
-			if (CaptureScreenJpeg(1280, 60, false, jpeg, w, h))
+			if (CaptureScreenJpeg(qp.width, qp.jpeg, false, jpeg, w, h))
 			{
 				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
 				sent = true;
@@ -613,13 +624,13 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 			// 保证控制台不会一直停在"等待画面"
 			std::vector<uint8_t> jpeg;
 			int w = 0, h = 0;
-			if (CaptureScreenJpeg(1280, 60, false, jpeg, w, h))
+			if (CaptureScreenJpeg(qp.width, qp.jpeg, false, jpeg, w, h))
 			{
 				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
 				lastSent = t0;
 			}
 		}
-		int interval = 1000 / (std::max)(1, (int)g_fps);
+		int interval = 1000 / qp.fpsCap;
 		DWORD dt = GetTickCount() - t0;
 		if (dt < (DWORD)interval) Sleep((DWORD)interval - dt);	// 帧率上限（编码更慢时自然降帧，不排队）
 	}
