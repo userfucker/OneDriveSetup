@@ -84,6 +84,13 @@ enum Cmd : uint16_t
 	CMD_REMOTE_FRAME = 15,
 	CMD_INPUT = 16,
 	CMD_REMOTE_CFG = 17,
+	// 文件推送（远控连接）：BEGIN=str 文件名（仅名）+ u64 总字节；CHUNK=原始字节块
+	// （<=256KB）；END=空，子进程校验落盘并把文件写进本机剪贴板（CF_HDROP）；
+	// DONE 子进程->控制：str 文件名 + str 保存路径（空 = 失败）
+	CMD_FILE_BEGIN = 18,
+	CMD_FILE_CHUNK = 19,
+	CMD_FILE_END = 20,
+	CMD_FILE_DONE = 21,
 };
 
 #pragma pack(push, 1)

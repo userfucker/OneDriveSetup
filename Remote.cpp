@@ -8,10 +8,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shlobj.h>
 #include <atomic>
+#include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#pragma comment(lib, "shell32.lib")
 
 using namespace gdproto;
 
@@ -36,8 +41,11 @@ bool SendAll(SOCKET s, const void* data, size_t len)
 	return true;
 }
 
+std::mutex g_sendMutex;	// 抓帧线程与输入线程（FILE_DONE）共用一条连接发送，必须串行
+
 bool SendFrame(SOCKET s, uint16_t cmd, const std::vector<uint8_t>& payload)
 {
+	std::lock_guard<std::mutex> lk(g_sendMutex);
 	FrameHead h;
 	h.magic = kMagic; h.ver = kVer; h.cmd = cmd; h.len = (uint32_t)payload.size();
 	return SendAll(s, &h, sizeof(h)) && (payload.empty() || SendAll(s, payload.data(), payload.size()));
@@ -123,15 +131,64 @@ void SendMouse(DWORD flags, LONG dx, LONG dy, DWORD data)
 	SendInput(1, &in, sizeof(in));
 }
 
-void SetClipboardFromUtf8(const std::string& utf8)
+std::wstring WideFromUtf8(const std::string& utf8)
 {
+	if (utf8.empty()) return {};
 	int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), nullptr, 0);
-	if (n <= 0) return;
+	if (n <= 0) return {};
 	std::wstring wide((size_t)n, L'\0');
 	MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), &wide[0], n);
-	if (!OpenClipboard(nullptr)) return;
+	return wide;
+}
+
+std::string Utf8FromWide(const std::wstring& wide)
+{
+	if (wide.empty()) return {};
+	int n = WideCharToMultiByte(CP_UTF8, 0, wide.data(), (int)wide.size(), nullptr, 0, nullptr, nullptr);
+	if (n <= 0) return {};
+	std::string utf8((size_t)n, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, wide.data(), (int)wide.size(), &utf8[0], n, nullptr, nullptr);
+	return utf8;
+}
+
+// 把输入线程切到当前交互桌面：进程若从非交互上下文拉起（PE 启动流程常见），
+// 线程默认窗口站/桌面的剪贴板与桌面程序用的不是同一个，写进去也粘不到。
+void AttachToInputDesktop()
+{
+	HDESK desk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+	if (!desk)
+	{
+		LogLine("远控：打开输入桌面失败（err=%lu），剪贴板可能不可用", GetLastError());
+		return;
+	}
+	if (!SetThreadDesktop(desk))
+		LogLine("远控：切换输入桌面失败（err=%lu）", GetLastError());
+	// 句柄故意不关：线程存活期一直用这个桌面
+}
+
+// 剪贴板是全局独占资源，被别的进程短暂占用时 OpenClipboard 会失败，带重试
+bool OpenClipboardRetry()
+{
+	for (int i = 0; i < 10; i++)
+	{
+		if (OpenClipboard(nullptr)) return true;
+		Sleep(30);
+	}
+	return false;
+}
+
+void SetClipboardFromUtf8(const std::string& utf8)
+{
+	std::wstring wide = WideFromUtf8(utf8);
+	if (wide.empty()) return;
+	if (!OpenClipboardRetry())
+	{
+		LogLine("远控：打开剪贴板失败（err=%lu），文本未写入", GetLastError());
+		return;
+	}
 	EmptyClipboard();
 	HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (wide.size() + 1) * sizeof(wchar_t));
+	bool ok = false;
 	if (hg)
 	{
 		void* dst = GlobalLock(hg);
@@ -139,11 +196,164 @@ void SetClipboardFromUtf8(const std::string& utf8)
 		{
 			memcpy(dst, wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
 			GlobalUnlock(hg);
-			SetClipboardData(CF_UNICODETEXT, hg);
+			ok = SetClipboardData(CF_UNICODETEXT, hg) != nullptr;
+			if (!ok) GlobalFree(hg);
 		}
 		else GlobalFree(hg);
 	}
 	CloseClipboard();
+	if (!ok) LogLine("远控：写入剪贴板文本失败（err=%lu）", GetLastError());
+}
+
+// ---------- 文件接收（Ctrl+Alt+V 复制文件时控制台推来） ----------
+
+// 落盘目录：桌面优先（PE 下可能是 X: 盘，不存在会自动建），退临时目录、再退程序目录
+std::wstring ResolveReceiveDir()
+{
+	static std::wstring dir = [] {
+		wchar_t buf[MAX_PATH] = {};
+		if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY | CSIDL_FLAG_CREATE,
+			nullptr, 0, buf)) && buf[0])
+			return std::wstring(buf);
+		DWORD n = GetTempPathW(MAX_PATH, buf);
+		if (n > 0 && n < MAX_PATH)
+		{
+			std::wstring t(buf, n);
+			while (!t.empty() && (t.back() == L'\\' || t.back() == L'/')) t.pop_back();
+			if (!t.empty()) return t;
+		}
+		if (GetModuleFileNameW(nullptr, buf, MAX_PATH))
+		{
+			std::wstring t(buf);
+			size_t pos = t.find_last_of(L"\\/");
+			if (pos != std::wstring::npos) return t.substr(0, pos);
+		}
+		return std::wstring(L"C:\\");
+	}();
+	return dir;
+}
+
+// 文件名净化：只留最后一段（防路径穿越），空/点名无效
+std::wstring SanitizeFileName(const std::wstring& raw)
+{
+	size_t pos = raw.find_last_of(L"\\/");
+	std::wstring name = (pos == std::wstring::npos) ? raw : raw.substr(pos + 1);
+	if (name.empty() || name == L"." || name == L"..") return {};
+	return name;
+}
+
+// 把已落盘文件写进本机剪贴板（CF_HDROP）：资源管理器的粘贴按钮随即可用
+bool SetClipboardFiles(const std::vector<std::wstring>& paths)
+{
+	if (paths.empty()) return false;
+	size_t bytes = sizeof(DROPFILES);
+	for (const std::wstring& p : paths) bytes += (p.size() + 1) * sizeof(wchar_t);
+	bytes += sizeof(wchar_t);	// 列表结尾的额外一个 NUL
+	HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+	if (!hg) return false;
+	auto* df = (DROPFILES*)GlobalLock(hg);
+	if (!df) { GlobalFree(hg); return false; }
+	df->pFiles = sizeof(DROPFILES);
+	df->fWide = TRUE;
+	wchar_t* list = (wchar_t*)((uint8_t*)df + sizeof(DROPFILES));
+	for (const std::wstring& p : paths)
+	{
+		memcpy(list, p.c_str(), (p.size() + 1) * sizeof(wchar_t));
+		list += p.size() + 1;
+	}
+	GlobalUnlock(hg);
+	if (!OpenClipboardRetry())
+	{
+		LogLine("远控：打开剪贴板失败（err=%lu），文件列表未写入", GetLastError());
+		GlobalFree(hg);
+		return false;
+	}
+	EmptyClipboard();
+	bool ok = SetClipboardData(CF_HDROP, hg) != nullptr;
+	if (!ok) GlobalFree(hg);
+	CloseClipboard();
+	if (!ok) LogLine("远控：写入剪贴板文件列表失败（err=%lu）", GetLastError());
+	return ok;
+}
+
+std::ofstream g_recvFile;
+std::wstring g_recvName;		// 当前文件的净化名（UTF-16）
+std::string g_recvNameUtf8;		// 回执用
+std::wstring g_recvPartPath;	// .part 临时路径
+unsigned long long g_recvExpect = 0, g_recvGot = 0;
+std::vector<std::wstring> g_received;	// 本会话已落盘文件（累积进剪贴板，可一次粘多个）
+
+void SendFileDone(SOCKET s, const std::string& nameUtf8, const std::string& pathUtf8)
+{
+	Writer w;
+	w.Str(nameUtf8);
+	w.Str(pathUtf8);
+	SendFrame(s, CMD_FILE_DONE, w.b);
+}
+
+void OnFileBegin(const std::vector<uint8_t>& p)
+{
+	if (g_recvFile.is_open())
+	{
+		g_recvFile.close();
+		DeleteFileW(g_recvPartPath.c_str());	// 上一个没收完，弃掉
+	}
+	Reader r(p.data(), p.size());
+	std::string nameUtf8;
+	uint64_t size = 0;
+	if (!r.Str(nameUtf8) || !r.U64(size)) return;
+	std::wstring name = SanitizeFileName(WideFromUtf8(nameUtf8));
+	if (name.empty())
+	{
+		LogLine("远控：收到非法文件名，拒绝");
+		return;
+	}
+	g_recvName = name;
+	g_recvNameUtf8 = nameUtf8;
+	g_recvExpect = size;
+	g_recvGot = 0;
+	g_recvPartPath = ResolveReceiveDir() + L"\\" + name + L".part";
+	g_recvFile.open(g_recvPartPath, std::ios::binary | std::ios::trunc);
+	if (!g_recvFile.is_open())
+		LogLine("远控：无法创建接收文件 %s", Utf8FromWide(g_recvPartPath).c_str());
+}
+
+void OnFileChunk(const std::vector<uint8_t>& p)
+{
+	if (!g_recvFile.is_open()) return;
+	g_recvFile.write((const char*)p.data(), (std::streamsize)p.size());
+	g_recvGot += p.size();
+}
+
+void OnFileEnd(SOCKET s)
+{
+	if (g_recvName.empty()) return;
+	if (g_recvFile.is_open()) g_recvFile.close();
+	std::string nameUtf8 = g_recvNameUtf8;
+	if (g_recvGot != g_recvExpect)
+	{
+		LogLine("远控：文件 %s 字节数不符（收到 %llu / 应有 %llu），弃掉",
+			nameUtf8.c_str(), g_recvGot, g_recvExpect);
+		DeleteFileW(g_recvPartPath.c_str());
+		g_recvName.clear();
+		SendFileDone(s, nameUtf8, "");
+		return;
+	}
+	std::wstring finalPath = ResolveReceiveDir() + L"\\" + g_recvName;
+	if (!MoveFileExW(g_recvPartPath.c_str(), finalPath.c_str(),
+		MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+	{
+		LogLine("远控：文件 %s 落盘改名失败（err=%lu）", nameUtf8.c_str(), GetLastError());
+		DeleteFileW(g_recvPartPath.c_str());
+		g_recvName.clear();
+		SendFileDone(s, nameUtf8, "");
+		return;
+	}
+	g_received.push_back(finalPath);
+	SetClipboardFiles(g_received);
+	LogLine("远控：文件已保存 %s", Utf8FromWide(finalPath).c_str());
+	g_recvName.clear();
+	SendFileDone(s, nameUtf8, Utf8FromWide(finalPath));
 }
 
 void DoInput(const std::vector<uint8_t>& p)
@@ -198,11 +408,15 @@ void DoInput(const std::vector<uint8_t>& p)
 
 void InputLoop(SOCKET s)
 {
+	AttachToInputDesktop();	// 先切到交互桌面，SendInput/剪贴板才作用在用户看得见的桌面上
 	uint16_t cmd;
 	std::vector<uint8_t> payload;
 	while (RecvFrame(s, cmd, payload))
 	{
 		if (cmd == CMD_INPUT) DoInput(payload);
+		else if (cmd == CMD_FILE_BEGIN) OnFileBegin(payload);
+		else if (cmd == CMD_FILE_CHUNK) OnFileChunk(payload);
+		else if (cmd == CMD_FILE_END) OnFileEnd(s);
 		else if (cmd == CMD_REMOTE_CFG)
 		{
 			Reader r(payload.data(), payload.size());
