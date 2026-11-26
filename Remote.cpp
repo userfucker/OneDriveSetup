@@ -18,6 +18,7 @@ namespace
 {
 
 std::atomic<bool> g_exit{ false };
+std::atomic<int> g_fps{ 30 };	// 当前帧率上限（REMOTE_CFG 会话中可调：15/30/60）
 
 // ---------- 帧 IO（与 NetClient 同款，本文件自带一份避免互相耦合） ----------
 
@@ -168,6 +169,12 @@ void InputLoop(SOCKET s)
 	while (RecvFrame(s, cmd, payload))
 	{
 		if (cmd == CMD_INPUT) DoInput(payload);
+		else if (cmd == CMD_REMOTE_CFG)
+		{
+			Reader r(payload.data(), payload.size());
+			uint8_t f = 0;
+			if (r.U8(f) && (f == 15 || f == 30 || f == 60)) g_fps = f;
+		}
 	}
 	g_exit = true;	// 连接断了，通知主循环退出
 }
@@ -175,9 +182,11 @@ void InputLoop(SOCKET s)
 } // namespace
 
 int RunRemoteChild(const char* host, int port, unsigned long parentPid,
-	const char* code, const char* fp)
+	const char* code, const char* fp, int fps)
 {
-	LogLine("远控子进程启动：回连 %s:%d（父进程 %lu）", host, port, parentPid);
+	if (fps != 15 && fps != 30 && fps != 60) fps = 30;
+	g_fps = fps;
+	LogLine("远控子进程启动：回连 %s:%d（父进程 %lu，帧率 %d）", host, port, parentPid, fps);
 
 	WSADATA wsa;
 	if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
@@ -210,6 +219,8 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 
 	HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)parentPid);
 	DWORD lastLockedSent = 0;
+	DWORD lastSent = 0;
+	bool useDxgi = true;	// 首选 DXGI 桌面复制；不可用（PE/无 GPU）回退 GDI
 	while (!g_exit)
 	{
 		if (parent && WaitForSingleObject(parent, 0) == WAIT_OBJECT_0) break;	// 父进程已退出
@@ -227,12 +238,39 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 		}
 		std::vector<uint8_t> jpeg;
 		int w = 0, h = 0;
-		if (CaptureScreenJpeg(1280, 60, jpeg, w, h))
+		bool sent = false;
+		if (useDxgi)
 		{
-			if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
+			if (CaptureDxgiJpeg(1280, 60, jpeg, w, h))
+			{
+				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
+				sent = true;
+				lastSent = t0;
+			}
+			else if (DxgiCaptureDead()) useDxgi = false;	// 本进程内永久回退
 		}
+		if (!useDxgi)
+		{
+			if (CaptureScreenJpeg(1280, 60, jpeg, w, h))
+			{
+				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
+				sent = true;
+				lastSent = t0;
+			}
+		}
+		else if (!sent && t0 - lastSent >= 1000)
+		{
+			// DXGI 下画面静止就没有新帧：每秒一张 GDI 保活帧（兼首帧），
+			// 保证控制台不会一直停在"等待画面"
+			if (CaptureScreenJpeg(1280, 60, jpeg, w, h))
+			{
+				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
+				lastSent = t0;
+			}
+		}
+		int interval = 1000 / (std::max)(1, (int)g_fps);
 		DWORD dt = GetTickCount() - t0;
-		if (dt < 66) Sleep(66 - dt);	// 帧率上限约 15 fps，局域网远控够用且不抢带宽
+		if (dt < (DWORD)interval) Sleep((DWORD)interval - dt);	// 帧率上限（编码更慢时自然降帧，不排队）
 	}
 	if (parent) CloseHandle(parent);
 	closesocket(s);
