@@ -53,7 +53,7 @@ int main(int argc, char** argv)
 	if (argc >= 7 && strcmp(argv[1], "remote") == 0)
 		return RunRemoteChild(argv[2], atoi(argv[3]),
 			strtoul(argv[4], nullptr, 10), argv[5], argv[6],
-			argc >= 8 ? atoi(argv[7]) : 30,
+			argc >= 8 ? atoi(argv[7]) : 0,
 			argc >= 9 ? atoi(argv[8]) : 0);
 
 	// 单实例（Local\ 作用域，普通用户与管理员各一份也无妨）
