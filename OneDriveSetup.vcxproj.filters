@@ -24,6 +24,9 @@
     <ClCompile Include="NetClient.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="H264Encoder.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="Capture.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -39,6 +42,9 @@
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="NetClient.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="H264Encoder.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="Capture.h">

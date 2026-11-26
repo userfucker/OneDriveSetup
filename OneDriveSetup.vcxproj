@@ -91,11 +91,14 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+      <AdditionalIncludeDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
+      <AdditionalDependencies Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">turbojpeg-static.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -109,6 +112,7 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <AdditionalIncludeDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -116,6 +120,8 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
+      <AdditionalDependencies Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">turbojpeg-static.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -127,11 +133,14 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+      <AdditionalIncludeDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
+      <AdditionalDependencies Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">turbojpeg-static.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -145,6 +154,7 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <AdditionalIncludeDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -152,6 +162,8 @@
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
+      <AdditionalDependencies Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">turbojpeg-static.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories Condition="Exists('$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform)\turbojpeg-static.lib')">$(ProjectDir)third_party\libjpeg-turbo\lib\$(Platform);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -160,6 +172,7 @@
     <ClCompile Include="NetClient.cpp" />
     <ClCompile Include="Capture.cpp" />
     <ClCompile Include="Remote.cpp" />
+    <ClCompile Include="H264Encoder.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Protocol.h" />
@@ -167,6 +180,7 @@
     <ClInclude Include="NetClient.h" />
     <ClInclude Include="Capture.h" />
     <ClInclude Include="Remote.h" />
+    <ClInclude Include="H264Encoder.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="agent.ini" />

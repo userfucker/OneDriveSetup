@@ -22,7 +22,8 @@
 //   WALL_START     控制->被控  开始推墙帧：u32 interval_ms + u16 width（目标宽，高等比缩放）
 //   WALL_STOP      控制->被控  停止推墙帧（空 payload）
 //   REMOTE_START   控制->被控  开远控会话（主连接下发）：u16 port（远控子进程回连控制台的端口，
-//                  IP 取主连接对端地址）+ u8 fps（初始帧率 15/30/60）；主进程拉起子进程独立回连
+//                  IP 取主连接对端地址）+ u8 fps（初始帧率 15/30/60）+ u8 mode（画面模式，见下）；
+//                  主进程拉起子进程独立回连
 //   REMOTE_STOP    控制->被控  结束远控会话（主连接下发，空 payload）；主进程回收子进程
 //   REMOTE_HELLO   子进程->控制 远控连接注册：str code + str fp
 //   REMOTE_FRAME   子进程->控制 远控实时帧：格式同 WALL_FRAME（flags + w + h + jpeg）
@@ -32,7 +33,8 @@
 //                    3 滚轮：i16 delta（正 = 上滚）
 //                    4 按键（键盘）：u8 scan（扫描码）+ u8 ext（扩展键）+ u8 down
 //                    5 剪贴板：str text（UTF-8，写入被控端剪贴板）
-//   REMOTE_CFG     控制->子进程 会话中调帧率（远控连接）：u8 fps（15/30/60）
+//   REMOTE_CFG     控制->子进程 会话中调参（远控连接）：u8 fps（15/30/60）+ u8 mode
+//                  mode 画面模式：0=全帧 JPEG 1=脏块 JPEG 2=H.264 硬件编码（三者可会话中热切换）
 //   REBOOT/SHUTDOWN 控制->被控 远程重启/关机（后续）
 //
 // HELLO payload 字段顺序（改顺序 = 改协议版本）：
@@ -60,7 +62,7 @@ namespace gdproto
 {
 
 constexpr uint32_t kMagic = 0x31534447;	// "GDS1"
-constexpr uint16_t kVer = 2;	// v2：图像帧 payload 首字节为 flags
+constexpr uint16_t kVer = 3;	// v3：远控模式协商 + REMOTE_FRAME 自描述（脏块/H.264）
 constexpr uint32_t kMaxPayload = 4u * 1024 * 1024;
 
 enum Cmd : uint16_t

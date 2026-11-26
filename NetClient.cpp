@@ -191,7 +191,7 @@ static void StopRemoteChild(HANDLE& proc)
 	}
 }
 
-static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& hw, uint16_t port, int fps)
+static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& hw, uint16_t port, int fps, int mode)
 {
 	// 子进程回连地址 = 主连接的对端（控制台）IP
 	sockaddr_in peer = {};
@@ -203,8 +203,8 @@ static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& h
 	wchar_t exe[MAX_PATH];
 	if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return nullptr;
 	wchar_t cmd[1024];
-	_snwprintf_s(cmd, _TRUNCATE, L"\"%s\" remote %S %u %lu %S %S %d",
-		exe, ip, (unsigned)port, GetCurrentProcessId(), cfg.code.c_str(), hw.fp.c_str(), fps);
+	_snwprintf_s(cmd, _TRUNCATE, L"\"%s\" remote %S %u %lu %S %S %d %d",
+		exe, ip, (unsigned)port, GetCurrentProcessId(), cfg.code.c_str(), hw.fp.c_str(), fps, mode);
 	STARTUPINFOW si{};
 	si.cb = sizeof(si);
 	si.dwFlags = STARTF_USESHOWWINDOW;
@@ -370,7 +370,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 				{
 					std::vector<uint8_t> jpeg;
 					int w = 0, h = 0;
-					if (CaptureScreenJpeg(0, 70, jpeg, w, h))
+					if (CaptureScreenJpeg(0, 70, true, jpeg, w, h))
 					{
 						if (!SendFrame(s, CMD_SCREENSHOT, BuildImageFrame(false, w, h, jpeg))) break;
 						LogLine("全屏截图已发送：%dx%d，%u KB", w, h, (unsigned)(jpeg.size() / 1024));
@@ -382,13 +382,15 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 			{
 				Reader r(p2.data(), p2.size());
 				uint16_t port = 0;
-				uint8_t fps = 30;
+				uint8_t fps = 30, mode = 0;
 				if (r.U16(port) && port != 0)
 				{
 					r.U8(fps);	// 旧控制台不带帧率字段时保持默认 30
+					r.U8(mode);	// 旧控制台不带模式字段时保持默认全帧
 					if (fps != 15 && fps != 30 && fps != 60) fps = 30;
+					if (mode > 2) mode = 0;
 					StopRemoteChild(remoteProc);	// 已有旧会话先回收
-					remoteProc = StartRemoteChild(s, cfg, hw, port, fps);
+					remoteProc = StartRemoteChild(s, cfg, hw, port, fps, mode);
 				}
 			}
 			else if (c2 == CMD_REMOTE_STOP)
@@ -412,7 +414,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 			{
 				std::vector<uint8_t> jpeg;
 				int w = 0, h = 0;
-				if (CaptureScreenJpeg(wallWidth, 55, jpeg, w, h))
+				if (CaptureScreenJpeg(wallWidth, 55, true, jpeg, w, h))
 				{
 					if (!SendFrame(s, CMD_WALL_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
 				}
