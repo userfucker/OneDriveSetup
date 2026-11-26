@@ -48,11 +48,10 @@ bool GetJpegClsid(CLSID& clsid)
 	return false;
 }
 
-// HBITMAP -> JPEG 字节（不接管 bmp 所有权）
-bool EncodeHbitmapToJpeg(HBITMAP bmp, int quality, std::vector<uint8_t>& jpeg)
+// GDI+ Bitmap -> JPEG 字节（不接管 img 所有权）
+bool EncodeBitmapToJpeg(Bitmap& img, int quality, std::vector<uint8_t>& jpeg)
 {
 	jpeg.clear();
-	Bitmap img(bmp, nullptr);
 	CLSID clsid;
 	if (img.GetLastStatus() != Ok || !GetJpegClsid(clsid)) return false;
 	ULONG q = (ULONG)quality;
@@ -90,6 +89,13 @@ bool EncodeHbitmapToJpeg(HBITMAP bmp, int quality, std::vector<uint8_t>& jpeg)
 	return ok;
 }
 
+// HBITMAP -> JPEG 字节（不接管 bmp 所有权）
+bool EncodeHbitmapToJpeg(HBITMAP bmp, int quality, std::vector<uint8_t>& jpeg)
+{
+	Bitmap img(bmp, nullptr);
+	return EncodeBitmapToJpeg(img, quality, jpeg);
+}
+
 // 把当前光标画到 dc 上（坐标/尺寸按 scale 缩放，与目标图一致）
 void DrawCursorOnto(HDC dc, double scale)
 {
@@ -109,19 +115,6 @@ void DrawCursorOnto(HDC dc, double scale)
 	if (ii.hbmColor) DeleteObject(ii.hbmColor);
 }
 
-// 创建 32bpp top-down DIB section（BGRA 布局，与 DXGI 桌面纹理一致）
-HBITMAP CreateDib(HDC dc, int w, int h, void** bits)
-{
-	BITMAPINFO bi{};
-	bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-	bi.bmiHeader.biWidth = w;
-	bi.bmiHeader.biHeight = -h;
-	bi.bmiHeader.biPlanes = 1;
-	bi.bmiHeader.biBitCount = 32;
-	bi.bmiHeader.biCompression = BI_RGB;
-	return CreateDIBSection(dc, &bi, DIB_RGB_COLORS, bits, nullptr, 0);
-}
-
 // ---------- DXGI 桌面复制（进程内单例；远控子进程专用） ----------
 
 ID3D11Device* g_d3dDev = nullptr;
@@ -131,8 +124,35 @@ ID3D11Texture2D* g_stage = nullptr;
 int g_stageW = 0, g_stageH = 0;
 bool g_dxgiDead = false;
 
+// GPU 缩放（VideoProcessor）：桌面纹理先在 GPU 上缩到目标尺寸，CPU 侧暂存
+// 只需目标大小（1080p 暂存从 8.3MB 降到 3.7MB），也省掉整帧 CPU 拷贝/拉伸
+ID3D11VideoDevice* g_vd = nullptr;
+ID3D11VideoContext* g_vctx = nullptr;
+ID3D11VideoProcessorEnumerator* g_vpEnum = nullptr;
+ID3D11VideoProcessor* g_vp = nullptr;
+ID3D11Texture2D* g_vpOut = nullptr;
+ID3D11VideoProcessorOutputView* g_vpOv = nullptr;
+int g_vpSrcW = 0, g_vpSrcH = 0, g_vpDstW = 0, g_vpDstH = 0;
+bool g_vpDead = false;
+
+// CPU 缩放时的目标位图缓存（避免每帧分配/释放数 MB 位图造成内存抖动）
+Bitmap* g_scaleBmp = nullptr;
+int g_scaleW = 0, g_scaleH = 0;
+
+void ReleaseVp()
+{
+	if (g_vpOv) { g_vpOv->Release(); g_vpOv = nullptr; }
+	if (g_vpOut) { g_vpOut->Release(); g_vpOut = nullptr; }
+	if (g_vp) { g_vp->Release(); g_vp = nullptr; }
+	if (g_vpEnum) { g_vpEnum->Release(); g_vpEnum = nullptr; }
+	g_vpSrcW = g_vpSrcH = g_vpDstW = g_vpDstH = 0;
+}
+
 void ReleaseDxgi()
 {
+	ReleaseVp();
+	if (g_vctx) { g_vctx->Release(); g_vctx = nullptr; }
+	if (g_vd) { g_vd->Release(); g_vd = nullptr; }
 	if (g_stage) { g_stage->Release(); g_stage = nullptr; }
 	if (g_dupl) { g_dupl->Release(); g_dupl = nullptr; }
 	if (g_d3dCtx) { g_d3dCtx->Release(); g_d3dCtx = nullptr; }
@@ -164,6 +184,60 @@ bool InitDxgi()
 	hr = output1->DuplicateOutput(g_d3dDev, &g_dupl);
 	output1->Release();
 	return SUCCEEDED(hr) && g_dupl != nullptr;
+}
+
+// 把桌面纹理在 GPU 上缩放到 g_vpOut（目标尺寸）；不可用返回 false，调用方走 CPU 路径
+bool VpScale(ID3D11Texture2D* srcTex, int srcW, int srcH, int dstW, int dstH)
+{
+	if (g_vpDead || !g_d3dDev || !g_d3dCtx) return false;
+	if (!g_vp || g_vpSrcW != srcW || g_vpSrcH != srcH || g_vpDstW != dstW || g_vpDstH != dstH)
+	{
+		ReleaseVp();
+		if (!g_vd && FAILED(g_d3dDev->QueryInterface(&g_vd))) { g_vpDead = true; return false; }
+		if (!g_vctx && FAILED(g_d3dCtx->QueryInterface(&g_vctx))) { g_vpDead = true; return false; }
+		D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
+		cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+		cd.InputWidth = (UINT)srcW;
+		cd.InputHeight = (UINT)srcH;
+		cd.OutputWidth = (UINT)dstW;
+		cd.OutputHeight = (UINT)dstH;
+		cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+		if (FAILED(g_vd->CreateVideoProcessorEnumerator(&cd, &g_vpEnum)) || !g_vpEnum)
+		{ g_vpDead = true; return false; }
+		if (FAILED(g_vd->CreateVideoProcessor(g_vpEnum, 0, &g_vp)) || !g_vp)
+		{ g_vpDead = true; return false; }
+		D3D11_TEXTURE2D_DESC td{};
+		td.Width = (UINT)dstW;
+		td.Height = (UINT)dstH;
+		td.MipLevels = 1;
+		td.ArraySize = 1;
+		td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		td.SampleDesc.Count = 1;
+		td.Usage = D3D11_USAGE_DEFAULT;
+		td.BindFlags = D3D11_BIND_RENDER_TARGET;
+		if (FAILED(g_d3dDev->CreateTexture2D(&td, nullptr, &g_vpOut)) || !g_vpOut)
+		{ g_vpDead = true; return false; }
+		D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+		ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+		ovd.Texture2D.MipSlice = 0;
+		if (FAILED(g_vd->CreateVideoProcessorOutputView(g_vpOut, g_vpEnum, &ovd, &g_vpOv)) || !g_vpOv)
+		{ g_vpDead = true; return false; }
+		g_vpSrcW = srcW; g_vpSrcH = srcH; g_vpDstW = dstW; g_vpDstH = dstH;
+	}
+	D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+	ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+	ivd.Texture2D.MipSlice = 0;
+	ivd.Texture2D.ArraySlice = 0;
+	ID3D11VideoProcessorInputView* iv = nullptr;
+	if (FAILED(g_vd->CreateVideoProcessorInputView(srcTex, g_vpEnum, &ivd, &iv)) || !iv)
+	{ g_vpDead = true; return false; }
+	D3D11_VIDEO_PROCESSOR_STREAM stream{};
+	stream.Enable = TRUE;
+	stream.pInputSurface = iv;
+	HRESULT hr = g_vctx->VideoProcessorBlt(g_vp, g_vpOv, 0, 1, &stream);
+	iv->Release();
+	if (FAILED(hr)) { g_vpDead = true; return false; }
+	return true;
 }
 
 } // namespace
@@ -253,6 +327,7 @@ bool CaptureDxgiJpeg(int targetWidth, int quality, std::vector<uint8_t>& jpeg, i
 		// 全屏切换/分辨率变化/锁屏切换会让复制接口失效：重建一次，再失败回退 GDI
 		g_dupl->Release();
 		g_dupl = nullptr;
+		ReleaseVp();	// 输入尺寸可能已变，VP 一并重建
 		if (!InitDxgi()) { g_dxgiDead = true; ReleaseDxgi(); }
 		return false;
 	}
@@ -282,84 +357,76 @@ bool CaptureDxgiJpeg(int targetWidth, int quality, std::vector<uint8_t>& jpeg, i
 		if (dstH < 1) dstH = 1;
 	}
 
+	// 优先 GPU 缩放：暂存纹理只需目标尺寸；不可用则整帧拷入大暂存走 CPU 缩放
+	bool gpuScaled = (dstW != srcW || dstH != srcH) && VpScale(tex, srcW, srcH, dstW, dstH);
+	ID3D11Texture2D* copySrc = gpuScaled ? g_vpOut : tex;
+	int copyW = gpuScaled ? dstW : srcW;
+	int copyH = gpuScaled ? dstH : srcH;
+
 	bool ok = false;
-	if (!g_stage || g_stageW != srcW || g_stageH != srcH)
+	if (!g_stage || g_stageW != copyW || g_stageH != copyH)
 	{
 		if (g_stage) { g_stage->Release(); g_stage = nullptr; }
-		D3D11_TEXTURE2D_DESC sd = desc;
+		D3D11_TEXTURE2D_DESC sd{};
+		sd.Width = (UINT)copyW;
+		sd.Height = (UINT)copyH;
+		sd.MipLevels = 1;
+		sd.ArraySize = 1;
+		sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+		sd.SampleDesc.Count = 1;
 		sd.Usage = D3D11_USAGE_STAGING;
-		sd.BindFlags = 0;
 		sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		sd.MiscFlags = 0;
 		if (SUCCEEDED(g_d3dDev->CreateTexture2D(&sd, nullptr, &g_stage)) && g_stage)
 		{
-			g_stageW = srcW;
-			g_stageH = srcH;
+			g_stageW = copyW;
+			g_stageH = copyH;
 		}
 	}
 	if (g_stage)
 	{
-		g_d3dCtx->CopyResource(g_stage, tex);
+		g_d3dCtx->CopyResource(g_stage, copySrc);
 		D3D11_MAPPED_SUBRESOURCE map{};
 		if (SUCCEEDED(g_d3dCtx->Map(g_stage, 0, D3D11_MAP_READ, 0, &map)))
 		{
-			HDC screenDc = GetDC(nullptr);
-			void* fullBits = nullptr;
-			HBITMAP fullDib = screenDc ? CreateDib(screenDc, srcW, srcH, &fullBits) : nullptr;
-			if (fullDib && fullBits)
+			// 直接把映射内存包成 GDI+ 位图（零拷贝；旧路径要先整帧 memcpy 进 DIB 再拉伸）
+			Bitmap wrap(copyW, copyH, (INT)map.RowPitch, PixelFormat32bppARGB, (BYTE*)map.pData);
+			if (wrap.GetLastStatus() == Ok)
 			{
-				const uint8_t* src = (const uint8_t*)map.pData;
-				uint8_t* dst = (uint8_t*)fullBits;
-				for (int y = 0; y < srcH; y++)
-					memcpy(dst + (size_t)y * srcW * 4, src + (size_t)y * map.RowPitch, (size_t)srcW * 4);
-			}
-			g_d3dCtx->Unmap(g_stage, 0);
-			if (fullDib && fullBits)
-			{
-				if (dstW == srcW && dstH == srcH)
+				if (gpuScaled || (dstW == srcW && dstH == srcH))
 				{
-					HDC memDc = CreateCompatibleDC(screenDc);
-					if (memDc)
-					{
-						HGDIOBJ old = SelectObject(memDc, fullDib);
-						DrawCursorOnto(memDc, 1.0);
-						SelectObject(memDc, old);
-						DeleteDC(memDc);
-					}
-					ok = EncodeHbitmapToJpeg(fullDib, quality, jpeg);
+					// 已是目标尺寸：光标直接画在包装位图上再编码
+					Graphics g(&wrap);
+					HDC hdc = g.GetHDC();
+					if (hdc) { DrawCursorOnto(hdc, (double)dstW / srcW); g.ReleaseHDC(hdc); }
+					ok = EncodeBitmapToJpeg(wrap, quality, jpeg);
 				}
 				else
 				{
-					void* dstBits = nullptr;
-					HBITMAP dstDib = CreateDib(screenDc, dstW, dstH, &dstBits);
-					HDC srcDc = CreateCompatibleDC(screenDc);
-					HDC dstDc = CreateCompatibleDC(screenDc);
-					if (dstDib && srcDc && dstDc)
+					// CPU 缩放：画进缓存的目标位图（双线性，比 HALFTONE 拉伸快数倍）
+					if (!g_scaleBmp || g_scaleW != dstW || g_scaleH != dstH)
 					{
-						HGDIOBJ o1 = SelectObject(srcDc, fullDib);
-						HGDIOBJ o2 = SelectObject(dstDc, dstDib);
-						SetStretchBltMode(dstDc, HALFTONE);
-						SetBrushOrgEx(dstDc, 0, 0, nullptr);
-						if (StretchBlt(dstDc, 0, 0, dstW, dstH, srcDc, 0, 0, srcW, srcH, SRCCOPY))
-						{
-							DrawCursorOnto(dstDc, (double)dstW / srcW);
-							ok = EncodeHbitmapToJpeg(dstDib, quality, jpeg);
-						}
-						SelectObject(srcDc, o1);
-						SelectObject(dstDc, o2);
+						delete g_scaleBmp;
+						g_scaleBmp = new Bitmap(dstW, dstH, PixelFormat32bppARGB);
+						g_scaleW = dstW;
+						g_scaleH = dstH;
 					}
-					if (srcDc) DeleteDC(srcDc);
-					if (dstDc) DeleteDC(dstDc);
-					if (dstDib) DeleteObject(dstDib);
+					if (g_scaleBmp && g_scaleBmp->GetLastStatus() == Ok)
+					{
+						Graphics g(g_scaleBmp);
+						g.SetInterpolationMode(InterpolationModeBilinear);
+						g.DrawImage(&wrap, Rect(0, 0, dstW, dstH), 0, 0, srcW, srcH, UnitPixel);
+						HDC hdc = g.GetHDC();
+						if (hdc) { DrawCursorOnto(hdc, (double)dstW / srcW); g.ReleaseHDC(hdc); }
+						ok = EncodeBitmapToJpeg(*g_scaleBmp, quality, jpeg);
+					}
 				}
-				if (ok) { outW = dstW; outH = dstH; }
-				DeleteObject(fullDib);
 			}
-			if (screenDc) ReleaseDC(nullptr, screenDc);
+			g_d3dCtx->Unmap(g_stage, 0);
 		}
 	}
 	tex->Release();
 	g_dupl->ReleaseFrame();
+	if (ok) { outW = dstW; outH = dstH; }
 	if (!ok) jpeg.clear();
 	return ok;
 }

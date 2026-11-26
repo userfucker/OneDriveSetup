@@ -439,14 +439,20 @@ void RunAgent(const AgentConfig& cfg, HwInfo& hw)
 		return;
 	}
 	ULONGLONG startTick = GetTickCount64();
-	int backoffMs = 1000;
+	int backoffMs = 500;
 	while (true)
 	{
 		g_sessionStart = 0;
 		RunSession(cfg, hw, startTick);
-		// 曾健康存活超过 30 秒的会话断开，退避从头算；连不上时才逐步拉长
-		if (g_sessionStart && GetTickCount64() - g_sessionStart > 30000) backoffMs = 1000;
+		// 会话曾建立且存活 >= 2 秒（真掉线，不是连上就被踢）：立即重连一次，
+		// 局域网里应该是秒连；只有连不上时才退避，且上限压到 3 秒
+		// （旧版上限 15 秒：控制台恢复时被控端常在长退避里干等，表现为"好几秒才上线"）
+		if (g_sessionStart && GetTickCount64() - g_sessionStart >= 2000)
+		{
+			backoffMs = 500;
+			continue;
+		}
 		Sleep((DWORD)backoffMs);
-		backoffMs = (std::min)(backoffMs * 2, 15000);
+		backoffMs = (std::min)(backoffMs * 2, 3000);
 	}
 }
