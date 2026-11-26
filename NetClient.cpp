@@ -219,6 +219,42 @@ static std::vector<uint8_t> BuildImageFrame(bool locked, int w, int h, const std
 	return fw.b;
 }
 
+// ---------- 关机 / 重启 ----------
+// 照搬 svchost 项目里实战验证过的 ShutdownSystem：先前提权，再
+// InitiateSystemShutdownEx（正常系统与 PE 都先走这条），失败兜底 wpeutil
+//（PE 下最可靠）。两条都失败只记日志、继续运行，不退出被控端。
+static bool ShutdownSystem(bool reboot)
+{
+	HANDLE hToken;
+	TOKEN_PRIVILEGES tp = {};
+	if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken))
+	{
+		LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid);
+		tp.PrivilegeCount = 1;
+		tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+		AdjustTokenPrivileges(hToken, FALSE, &tp, 0, NULL, 0);
+		CloseHandle(hToken);
+	}
+	if (InitiateSystemShutdownExA(NULL, NULL, 0, TRUE, reboot, SHTDN_REASON_MAJOR_OTHER))
+		return true;	// 已发起：系统进入关停流程，本进程随系统结束
+	LogLine("InitiateSystemShutdownEx 失败（err=%lu），改走 wpeutil", GetLastError());
+	const char* cmd = reboot ? "wpeutil reboot" : "wpeutil shutdown";
+	char cmdBuf[64];
+	strcpy_s(cmdBuf, cmd);
+	STARTUPINFOA si = { sizeof(si) };
+	si.dwFlags = STARTF_USESHOWWINDOW;
+	si.wShowWindow = SW_HIDE;
+	PROCESS_INFORMATION pi = {};
+	if (CreateProcessA(NULL, cmdBuf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+	{
+		CloseHandle(pi.hProcess);
+		CloseHandle(pi.hThread);
+		return true;
+	}
+	LogLine("wpeutil 拉起失败（err=%lu）", GetLastError());
+	return false;
+}
+
 // ---------- 远控子进程管理 ----------
 
 static void StopRemoteChild(HANDLE& proc)
@@ -442,7 +478,15 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 				StopRemoteChild(remoteProc);
 				LogLine("远控会话结束（控制台下发停止）");
 			}
-			// 其余命令字（关机/重启）在后续步骤接入
+			else if (c2 == CMD_REBOOT || c2 == CMD_SHUTDOWN)
+			{
+				bool reboot = (c2 == CMD_REBOOT);
+				LogLine(reboot ? "收到重启命令，执行重启" : "收到关机命令，执行关机");
+				if (ShutdownSystem(reboot))
+					LogLine("关机/重启已发起");
+				else
+					LogLine("关机/重启未能发起，继续运行（详见上面的日志）");	// 不退出、不关会话，继续正常服务
+			}
 		}
 		// 屏幕墙帧：到间隔就抓一帧推过去（抓屏+编码约几十 ms，不影响 3 秒心跳）；
 		// 锁屏时不抓图，只推锁屏标记帧，控制台据此显示"锁屏"
