@@ -9,4 +9,4 @@
 // =====================================================================
 
 int RunRemoteChild(const char* host, int port, unsigned long parentPid,
-	const char* code, const char* fp, int fps, int mode);
+	const char* code, const char* fp, int quality, int mode);
