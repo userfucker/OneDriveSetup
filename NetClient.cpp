@@ -191,7 +191,7 @@ static void StopRemoteChild(HANDLE& proc)
 	}
 }
 
-static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& hw, uint16_t port, int fps, int mode)
+static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& hw, uint16_t port, int quality, int mode)
 {
 	// 子进程回连地址 = 主连接的对端（控制台）IP
 	sockaddr_in peer = {};
@@ -204,7 +204,7 @@ static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& h
 	if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return nullptr;
 	wchar_t cmd[1024];
 	_snwprintf_s(cmd, _TRUNCATE, L"\"%s\" remote %S %u %lu %S %S %d %d",
-		exe, ip, (unsigned)port, GetCurrentProcessId(), cfg.code.c_str(), hw.fp.c_str(), fps, mode);
+		exe, ip, (unsigned)port, GetCurrentProcessId(), cfg.code.c_str(), hw.fp.c_str(), quality, mode);
 	STARTUPINFOW si{};
 	si.cb = sizeof(si);
 	si.dwFlags = STARTF_USESHOWWINDOW;
@@ -382,15 +382,15 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 			{
 				Reader r(p2.data(), p2.size());
 				uint16_t port = 0;
-				uint8_t fps = 30, mode = 0;
+				uint8_t quality = 0, mode = 0;
 				if (r.U16(port) && port != 0)
 				{
-					r.U8(fps);	// 旧控制台不带帧率字段时保持默认 30
+					r.U8(quality);	// 旧控制台不带画质字段时保持默认流畅
 					r.U8(mode);	// 旧控制台不带模式字段时保持默认全帧
-					if (fps != 15 && fps != 30 && fps != 60) fps = 30;
+					if (quality > 1) quality = 0;
 					if (mode > 2) mode = 0;
 					StopRemoteChild(remoteProc);	// 已有旧会话先回收
-					remoteProc = StartRemoteChild(s, cfg, hw, port, fps, mode);
+					remoteProc = StartRemoteChild(s, cfg, hw, port, quality, mode);
 				}
 			}
 			else if (c2 == CMD_REMOTE_STOP)
