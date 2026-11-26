@@ -7,8 +7,11 @@
 #include <windows.h>
 #include <cstdarg>
 #include <cstdio>
+#include <atomic>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <thread>
 #include <mutex>
 #include <string>
 
@@ -167,6 +170,43 @@ static LONGLONG QpcNow()
 	return li.QuadPart;
 }
 
+// ---------- 抓帧看门狗 ----------
+// 抓帧在独立线程里跑，主循环最多等 1.5 秒：PE/虚拟机里 GDI 抓帧偶发卡死
+// （2026-11-26 PE 实测：远控开始后屏幕墙抓帧卡住，主循环停摆、心跳中断，
+// 控制台把还活着的被控端判了离线）。卡死被关在抓帧线程里，主循环跳过本帧
+// 继续跑；卡住的线程最多留一个（g_captureBusy 门控），它自己恢复后退出。
+static std::atomic<bool> g_captureBusy{ false };
+static bool CaptureWithWatchdog(int width, int quality, bool withCursor,
+	std::vector<uint8_t>& jpeg, int& w, int& h, const char* what)
+{
+	if (g_captureBusy) return false;	// 上一帧还卡着：跳过本帧，别再堆线程
+	struct CapRes { std::vector<uint8_t> jpeg; int w = 0, h = 0; bool ok = false; std::atomic<bool> done{ false }; };
+	auto res = std::make_shared<CapRes>();
+	g_captureBusy = true;
+	std::thread([res, width, quality, withCursor] {
+		std::vector<uint8_t> j;
+		int w = 0, h = 0;
+		if (CaptureScreenJpeg(width, quality, withCursor, j, w, h))
+		{
+			res->jpeg = std::move(j);
+			res->w = w; res->h = h; res->ok = true;
+		}
+		res->done = true;
+		g_captureBusy = false;
+	}).detach();
+	DWORD t0 = GetTickCount();
+	while (!res->done && GetTickCount() - t0 < 1500) Sleep(5);
+	if (!res->done)
+	{
+		LogLine("%s抓帧超时（>1.5 秒），跳过本帧", what);
+		return false;
+	}
+	if (!res->ok) return false;
+	jpeg = std::move(res->jpeg);
+	w = res->w; h = res->h;
+	return true;
+}
+
 // 组一帧图像帧 payload：u8 flags（bit0 = 锁屏）+ u16 w + u16 h + u32 jpeg_len + jpeg
 static std::vector<uint8_t> BuildImageFrame(bool locked, int w, int h, const std::vector<uint8_t>& jpeg)
 {
@@ -250,6 +290,10 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 	{
 		BOOL noDelay = TRUE;
 		setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&noDelay, sizeof(noDelay));
+		// 发送超时兜底：send 永久阻塞会把主循环（心跳）一起拖死、被控制台判离线；
+		// 5 秒发不出去就让 SendFrame 失败 -> 会话结束走重连，自愈且日志留痕
+		DWORD sndTmo = 5000;
+		setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sndTmo, sizeof(sndTmo));
 	}
 	// 本地端地址 = 真正的局域网 IP（走对网卡的那张）
 	{
@@ -370,7 +414,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 				{
 					std::vector<uint8_t> jpeg;
 					int w = 0, h = 0;
-					if (CaptureScreenJpeg(0, 70, true, jpeg, w, h))
+					if (CaptureWithWatchdog(0, 70, true, jpeg, w, h, "全屏截图"))
 					{
 						if (!SendFrame(s, CMD_SCREENSHOT, BuildImageFrame(false, w, h, jpeg))) break;
 						LogLine("全屏截图已发送：%dx%d，%u KB", w, h, (unsigned)(jpeg.size() / 1024));
@@ -414,7 +458,7 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 			{
 				std::vector<uint8_t> jpeg;
 				int w = 0, h = 0;
-				if (CaptureScreenJpeg(wallWidth, 55, true, jpeg, w, h))
+				if (CaptureWithWatchdog(wallWidth, 55, true, jpeg, w, h, "屏幕墙"))
 				{
 					if (!SendFrame(s, CMD_WALL_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
 				}
