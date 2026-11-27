@@ -23,8 +23,10 @@ static AgentConfig LoadConfig()
 	AgentConfig cfg;
 	std::wstring ini = ExeDir() + L"\\agent.ini";
 	wchar_t buf[256];
-	// [server] host / port：测试阶段 host = 控制端 IP（192.168.3.7），服务器阶段换服务器地址
-	GetPrivateProfileStringW(L"server", L"host", L"192.168.3.7", buf, 256, ini.c_str());
+	// [server] host / port：默认连中继服务器（103.52.153.5）；局域网直连测试时
+	// 在 agent.ini 里把 host 改成控制台 IP 即可（子进程回连地址取主连接对端，
+	// 两种拓扑同一套代码）
+	GetPrivateProfileStringW(L"server", L"host", L"103.52.153.5", buf, 256, ini.c_str());
 	cfg.host = WideToUtf8(std::wstring(buf));
 	cfg.port = GetPrivateProfileIntW(L"server", L"port", 17117, ini.c_str());
 	// [id] code：设备标识（10 字符，与控制端输入的一致才能注册）
