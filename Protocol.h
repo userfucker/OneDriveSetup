@@ -92,6 +92,9 @@ enum Cmd : uint16_t
 	CMD_FILE_CHUNK = 19,
 	CMD_FILE_END = 20,
 	CMD_FILE_DONE = 21,
+	// 新一批文件开始（空载荷）：被控端清空历次累积列表，本批落盘后剪贴板只含
+	// 本批——与本机"复制即替换剪贴板"的语义一致
+	CMD_FILE_BATCH = 22,
 };
 
 #pragma pack(push, 1)
