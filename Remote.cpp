@@ -24,7 +24,7 @@ namespace
 {
 
 std::atomic<bool> g_exit{ false };
-std::atomic<int> g_quality{ 0 };	// 画质档（REMOTE_CFG 会话中可调：0=流畅 1=原画质）
+std::atomic<int> g_quality{ 1 };	// 画质档（REMOTE_CFG 会话中可调：0=流畅 1=原画质，默认原画质）
 
 // 画质档参数：抓帧目标宽（0=原生）、JPEG 质量、帧率上限（节流用，编码更慢时自然降帧）
 struct QualityParams { int width; int jpeg; int fpsCap; };
@@ -461,7 +461,7 @@ void InputLoop(SOCKET s)
 int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 	const char* code, const char* fp, int quality, int mode)
 {
-	if (quality < 0 || quality > 1) quality = 0;
+	if (quality < 0 || quality > 1) quality = 1;
 	if (mode < 0 || mode > 2) mode = 0;
 	g_quality = quality;
 	g_mode = mode;
