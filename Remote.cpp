@@ -214,28 +214,42 @@ void SetClipboardFromUtf8(const std::string& utf8)
 
 // ---------- 文件接收（Ctrl+Alt+V 复制文件时控制台推来） ----------
 
-// 落盘目录：桌面优先（PE 下可能是 X: 盘，不存在会自动建），退临时目录、再退程序目录
+// 暂存目录：收到的文件先落在这里"候剪贴板"，任何可见位置都不出现；用户在
+// 资源管理器点粘贴时才由系统复制到目标位置（与本机复制语义一致）。
+// %TEMP%\GameDesksRecv（隐藏），退程序目录下的同名子目录。
+// 首次解析时清空上个会话没被粘走的残留（本进程刚起，剪贴板不会引用它们）
 std::wstring ResolveReceiveDir()
 {
 	static std::wstring dir = [] {
 		wchar_t buf[MAX_PATH] = {};
-		if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY | CSIDL_FLAG_CREATE,
-			nullptr, 0, buf)) && buf[0])
-			return std::wstring(buf);
+		std::wstring base;
 		DWORD n = GetTempPathW(MAX_PATH, buf);
 		if (n > 0 && n < MAX_PATH)
 		{
-			std::wstring t(buf, n);
-			while (!t.empty() && (t.back() == L'\\' || t.back() == L'/')) t.pop_back();
-			if (!t.empty()) return t;
+			base.assign(buf, n);
+			while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
 		}
-		if (GetModuleFileNameW(nullptr, buf, MAX_PATH))
+		if (base.empty() && GetModuleFileNameW(nullptr, buf, MAX_PATH))
 		{
 			std::wstring t(buf);
 			size_t pos = t.find_last_of(L"\\/");
-			if (pos != std::wstring::npos) return t.substr(0, pos);
+			if (pos != std::wstring::npos) base = t.substr(0, pos);
 		}
-		return std::wstring(L"C:\\");
+		if (base.empty()) base = L"C:";
+		std::wstring d = base + L"\\GameDesksRecv";
+		CreateDirectoryW(d.c_str(), nullptr);
+		SetFileAttributesW(d.c_str(), FILE_ATTRIBUTE_HIDDEN);	// 暂存区不示人
+		WIN32_FIND_DATAW fd{};
+		HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			do {
+				if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+				DeleteFileW((d + L"\\" + fd.cFileName).c_str());
+			} while (FindNextFileW(h, &fd));
+			FindClose(h);
+		}
+		return d;
 	}();
 	return dir;
 }
@@ -288,7 +302,13 @@ std::wstring g_recvName;		// 当前文件的净化名（UTF-16）
 std::string g_recvNameUtf8;		// 回执用
 std::wstring g_recvPartPath;	// .part 临时路径
 unsigned long long g_recvExpect = 0, g_recvGot = 0;
-std::vector<std::wstring> g_received;	// 本会话已落盘文件（累积进剪贴板，可一次粘多个）
+std::vector<std::wstring> g_received;	// 本批已落盘文件（写进剪贴板供粘贴；新一批开始时清空）
+
+// 新一批文件开始（CMD_FILE_BATCH）：清空累积——本机复制是替换剪贴板，被控端跟着替换
+void OnFileBatch()
+{
+	g_received.clear();
+}
 
 void SendFileDone(SOCKET s, const std::string& nameUtf8, const std::string& pathUtf8)
 {
@@ -358,7 +378,7 @@ void OnFileEnd(SOCKET s)
 	}
 	g_received.push_back(finalPath);
 	SetClipboardFiles(g_received);
-	LogLine("远控：文件已保存 %s", Utf8FromWide(finalPath).c_str());
+	LogLine("远控：文件已暂存 %s（已进剪贴板，待粘贴）", Utf8FromWide(finalPath).c_str());
 	g_recvName.clear();
 	SendFileDone(s, nameUtf8, Utf8FromWide(finalPath));
 }
@@ -424,6 +444,7 @@ void InputLoop(SOCKET s)
 		else if (cmd == CMD_FILE_BEGIN) OnFileBegin(payload);
 		else if (cmd == CMD_FILE_CHUNK) OnFileChunk(payload);
 		else if (cmd == CMD_FILE_END) OnFileEnd(s);
+		else if (cmd == CMD_FILE_BATCH) OnFileBatch();
 		else if (cmd == CMD_REMOTE_CFG)
 		{
 			Reader r(payload.data(), payload.size());
