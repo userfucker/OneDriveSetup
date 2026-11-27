@@ -462,12 +462,12 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 			{
 				Reader r(p2.data(), p2.size());
 				uint16_t port = 0;
-				uint8_t quality = 0, mode = 0;
+				uint8_t quality = 1, mode = 0;
 				if (r.U16(port) && port != 0)
 				{
 					r.U8(quality);	// 旧控制台不带画质字段时保持默认流畅
 					r.U8(mode);	// 旧控制台不带模式字段时保持默认全帧
-					if (quality > 1) quality = 0;
+					if (quality > 1) quality = 1;
 					if (mode > 2) mode = 0;
 					StopRemoteChild(remoteProc);	// 已有旧会话先回收
 					remoteProc = StartRemoteChild(s, cfg, hw, port, quality, mode);
