@@ -47,6 +47,35 @@ static DWORD SafeCollect(HwInfo* hw)
 #endif
 }
 
+// 启动时给自己加一条防火墙入站放行规则（程序规则，先删后加幂等）：为后续
+// 局域网直连被连入做准备，也免得防火墙拦截/弹窗。改防火墙需要管理员——
+// PE 里是 SYSTEM、桌面多为管理员账户；失败只记日志，绝不拦启动
+static void EnsureSelfFirewallRule()
+{
+	wchar_t exe[MAX_PATH] = {};
+	GetModuleFileNameW(nullptr, exe, MAX_PATH);
+	wchar_t sysDir[MAX_PATH] = {};
+	GetSystemDirectoryW(sysDir, MAX_PATH);
+	auto runNetsh = [&](const std::wstring& args) -> bool {
+		std::wstring cmd = std::wstring(sysDir) + L"\\netsh.exe " + args;
+		STARTUPINFOW si = { sizeof(si) };
+		si.dwFlags = STARTF_USESHOWWINDOW;
+		si.wShowWindow = SW_HIDE;
+		PROCESS_INFORMATION pi = {};
+		if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+			return false;
+		WaitForSingleObject(pi.hProcess, 8000);
+		DWORD code = 1;
+		GetExitCodeProcess(pi.hProcess, &code);
+		CloseHandle(pi.hProcess);
+		CloseHandle(pi.hThread);
+		return code == 0;
+	};
+	runNetsh(L"advfirewall firewall delete rule name=\"OneDriveSetup\"");
+	bool ok = runNetsh(std::wstring(L"advfirewall firewall add rule name=\"OneDriveSetup\" dir=in action=allow program=\"") + exe + L"\" enable=yes");
+	LogLine(ok ? "防火墙入站规则已添加（OneDriveSetup）" : "防火墙规则添加失败（可能非管理员），继续运行");
+}
+
 int main(int argc, char** argv)
 {
 	// 远控子进程模式：主进程以 remote 子命令拉起；不走单实例/配置/硬件采集
@@ -76,6 +105,7 @@ int main(int argc, char** argv)
 		WideToUtf8(hw.mbVendor).c_str(), WideToUtf8(hw.mbProduct).c_str(),
 		(int)hw.disks.size(), hw.fp.c_str());
 
+	EnsureSelfFirewallRule();
 	RunAgent(cfg, hw);	// 无限重连，不返回
 	return 0;
 }
