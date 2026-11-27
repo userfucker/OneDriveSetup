@@ -95,6 +95,15 @@ enum Cmd : uint16_t
 	// 新一批文件开始（空载荷）：被控端清空历次累积列表，本批落盘后剪贴板只含
 	// 本批——与本机"复制即替换剪贴板"的语义一致
 	CMD_FILE_BATCH = 22,
+	// 服务器中继（控制台 <-> 服务器之间专用，被控端不发这两个）：
+	// CONSOLE_HELLO 控制台注册：str code + u8 channel（0 主通道 / 1 远控通道），
+	//   服务器回 HELLO_ACK；同标识第二个控制台主通道连入时，旧控制台被踢下线
+	// FWD 转发封装：str fp + u16 innerCmd + innerPayload 原始字节——服务器按 fp
+	//   把内层帧原样转给对应被控端（主通道）或其远控子进程（远控通道），反向亦然
+	// PEER_OFFLINE 只出现在 FWD 的 innerCmd 里（空载荷）：对端连接已断开
+	CMD_CONSOLE_HELLO = 23,
+	CMD_FWD = 24,
+	CMD_PEER_OFFLINE = 25,
 };
 
 #pragma pack(push, 1)
