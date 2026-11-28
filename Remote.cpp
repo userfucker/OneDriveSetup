@@ -81,23 +81,25 @@ bool RecvFrame(SOCKET s, uint16_t& cmd, std::vector<uint8_t>& payload)
 	return true;
 }
 
-// 组一帧图像帧 payload（与 NetClient 的 BuildImageFrame 同格式）
+// 组一帧图像帧 payload（与 NetClient 的 BuildImageFrame 同格式）。
+// locked 只是 flags bit0 的状态标记（当前在锁屏桌面），图像照常带上——
+// 控制台据此既显示真实锁屏画面又标注状态；只有 jpeg 为空时才是纯标记帧。
 std::vector<uint8_t> BuildImageFrame(bool locked, int w, int h, const std::vector<uint8_t>& jpeg)
 {
 	Writer fw;
 	fw.U8(locked ? 1 : 0);
 	fw.U16((uint16_t)w);
 	fw.U16((uint16_t)h);
-	fw.U32(locked ? 0u : (uint32_t)jpeg.size());
-	if (!locked && !jpeg.empty()) fw.Raw(jpeg.data(), jpeg.size());
+	fw.U32((uint32_t)jpeg.size());
+	if (!jpeg.empty()) fw.Raw(jpeg.data(), jpeg.size());
 	return fw.b;
 }
 
-// 脏块帧：flags bit1 + 全尺寸 + 若干矩形块（各自 JPEG）
-std::vector<uint8_t> BuildDirtyFrame(int fullW, int fullH, const std::vector<RemoteRectJpeg>& rects)
+// 脏块帧：flags bit1 + 全尺寸 + 若干矩形块（各自 JPEG）；锁屏时再加 bit0
+std::vector<uint8_t> BuildDirtyFrame(bool locked, int fullW, int fullH, const std::vector<RemoteRectJpeg>& rects)
 {
 	Writer fw;
-	fw.U8(2);
+	fw.U8(2 | (locked ? 1 : 0));
 	fw.U16((uint16_t)fullW);
 	fw.U16((uint16_t)fullH);
 	fw.U16((uint16_t)rects.size());
@@ -440,6 +442,7 @@ void InputLoop(SOCKET s)
 	std::vector<uint8_t> payload;
 	while (RecvFrame(s, cmd, payload))
 	{
+		SyncThreadDesktop();	// 逐包跟随输入桌面：锁屏后输入要落到 Winlogon 桌面（点登录、输密码），解锁后切回
 		if (cmd == CMD_INPUT) DoInput(payload);
 		else if (cmd == CMD_FILE_BEGIN) OnFileBegin(payload);
 		else if (cmd == CMD_FILE_CHUNK) OnFileChunk(payload);
@@ -524,7 +527,14 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 			codecSent = false;
 		}
 		QualityParams qp = QParams();
-		if (IsScreenLocked())
+		// 桌面跟随：锁屏/解锁会把输入桌面在 Default 与 Winlogon 之间切换，
+		// 捕获线程必须跟着切过去才能继续出图（输入线程在 InputLoop 里逐包
+		// 同步）。切进 Winlogon 桌面需要相应权限——被控端以 SYSTEM 身份
+		// 运行时没问题；普通用户会被拒绝（deskSync < 0），那种情况退回旧
+		// 行为：只发锁屏标记帧、不发图，控制台显示"锁屏中，等待解锁"。
+		int deskSync = SyncThreadDesktop();
+		bool locked = IsScreenLocked();
+		if (deskSync < 0)
 		{
 			if (t0 - lastLockedSent >= 1000)
 			{
@@ -534,6 +544,18 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 			}
 			Sleep(100);
 			continue;
+		}
+		if (deskSync > 0)
+		{
+			// 刚换桌面：DXGI 复制对象绑在旧桌面上，下一次取帧会以
+			// ACCESS_LOST 自愈重建；状态类编码（脏块/H.264）全部重置并
+			// 强制关键帧，画面尺寸也可能与旧桌面不同
+			forceKey = true;
+			framesSinceKey = 0;
+			enc.Shutdown();
+			encReady = false;
+			codecSent = false;
+			LogLine(locked ? "远控：已切换到锁屏桌面，继续推帧" : "远控：已切换回用户桌面");
 		}
 		bool sent = false;
 		bool connDead = false;
@@ -582,7 +604,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 								if (enc.Encode(fd.nv12.data(), fd.nv12.size(), wantKey, bytes, isKey)
 									&& !bytes.empty())
 								{
-									uint8_t fl = 4 | (isKey ? 16 : 0);
+									uint8_t fl = 4 | (isKey ? 16 : 0) | (locked ? 1 : 0);
 									if (!SendFrame(s, CMD_REMOTE_FRAME,
 										BuildVideoFrame(fl, fd.fullW, fd.fullH, bytes)))
 										connDead = true;
@@ -607,7 +629,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 					if (fd.kind == 1)
 					{
 						if (!SendFrame(s, CMD_REMOTE_FRAME,
-							BuildImageFrame(false, fd.fullW, fd.fullH, fd.jpeg)))
+							BuildImageFrame(locked, fd.fullW, fd.fullH, fd.jpeg)))
 							connDead = true;
 						sent = true;
 						lastSent = t0;
@@ -617,7 +639,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 					else if (fd.kind == 2)
 					{
 						if (!SendFrame(s, CMD_REMOTE_FRAME,
-							BuildDirtyFrame(fd.fullW, fd.fullH, fd.rects)))
+							BuildDirtyFrame(locked, fd.fullW, fd.fullH, fd.rects)))
 							connDead = true;
 						sent = true;
 						lastSent = t0;
@@ -634,7 +656,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 			int w = 0, h = 0;
 			if (CaptureScreenJpeg(qp.width, qp.jpeg, false, jpeg, w, h))
 			{
-				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
+				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(locked, w, h, jpeg))) break;
 				sent = true;
 				lastSent = t0;
 			}
@@ -647,7 +669,7 @@ int RunRemoteChild(const char* host, int port, unsigned long parentPid,
 			int w = 0, h = 0;
 			if (CaptureScreenJpeg(qp.width, qp.jpeg, false, jpeg, w, h))
 			{
-				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
+				if (!SendFrame(s, CMD_REMOTE_FRAME, BuildImageFrame(locked, w, h, jpeg))) break;
 				lastSent = t0;
 			}
 		}
