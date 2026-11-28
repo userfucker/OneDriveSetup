@@ -15,7 +15,10 @@
 #include <thread>
 #include <mutex>
 #include <string>
-
+#include <wtsapi32.h>
+#include <userenv.h>
+#pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "ws2_32.lib")
 
 using namespace gdproto;
@@ -292,20 +295,94 @@ static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& h
 	if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return nullptr;
 	wchar_t cmd[1024];
 	_snwprintf_s(cmd, _TRUNCATE, L"\"%s\" remote %S %u %lu %S %S %d %d",
-		exe, ip, (unsigned)port, GetCurrentProcessId(), cfg.code.c_str(), hw.fp.c_str(), quality, mode);
+		exe, ip, (unsigned)port, GetCurrentProcessId(),
+		cfg.code.c_str(), hw.fp.c_str(), quality, mode);
+
 	STARTUPINFOW si{};
 	si.cb = sizeof(si);
+	si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
 	si.dwFlags = STARTF_USESHOWWINDOW;
 	si.wShowWindow = SW_HIDE;
 	PROCESS_INFORMATION pi{};
-	if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-		nullptr, nullptr, &si, &pi))
+
+	// ---------- 判断当前是否以服务（Session 0）方式运行 ----------
+	DWORD selfSession = 0;
+	ProcessIdToSessionId(GetCurrentProcessId(), &selfSession);
+
+	if (selfSession == 0)
 	{
-		LogLine("远控子进程拉起失败（err=%lu）", GetLastError());
-		return nullptr;
+		// 服务模式：用 CreateProcessAsUserW 把子进程注入到活动用户 Session
+		// 这样子进程同时拥有 SYSTEM 权限 + 用户桌面（能抓屏/注入输入）
+		DWORD activeSession = WTSGetActiveConsoleSessionId();
+		if (activeSession == 0xFFFFFFFF)
+		{
+			LogLine("远控子进程拉起失败：没有活动用户会话");
+			return nullptr;
+		}
+
+		// 复制当前进程（SYSTEM）令牌
+		HANDLE hSelfToken = nullptr;
+		if (!OpenProcessToken(GetCurrentProcess(),
+			TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &hSelfToken))
+		{
+			LogLine("远控子进程拉起失败：OpenProcessToken err=%lu", GetLastError());
+			return nullptr;
+		}
+
+		HANDLE hDupToken = nullptr;
+		BOOL ok = DuplicateTokenEx(hSelfToken, MAXIMUM_ALLOWED, nullptr,
+			SecurityIdentification, TokenPrimary, &hDupToken);
+		CloseHandle(hSelfToken);
+		if (!ok)
+		{
+			LogLine("远控子进程拉起失败：DuplicateTokenEx err=%lu", GetLastError());
+			return nullptr;
+		}
+
+		// 把令牌的 SessionId 改成活动用户 Session
+		if (!SetTokenInformation(hDupToken, TokenSessionId,
+			&activeSession, sizeof(activeSession)))
+		{
+			LogLine("远控子进程拉起失败：SetTokenInformation err=%lu", GetLastError());
+			CloseHandle(hDupToken);
+			return nullptr;
+		}
+
+		// 加载用户环境（环境变量等，部分程序依赖）
+		LPVOID pEnv = nullptr;
+		CreateEnvironmentBlock(&pEnv, hDupToken, FALSE);
+
+		DWORD flags = CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS;
+		if (pEnv) flags |= CREATE_UNICODE_ENVIRONMENT;
+
+		ok = CreateProcessAsUserW(hDupToken, nullptr, cmd,
+			nullptr, nullptr, FALSE, flags, pEnv, nullptr, &si, &pi);
+
+		if (pEnv) DestroyEnvironmentBlock(pEnv);
+		CloseHandle(hDupToken);
+
+		if (!ok)
+		{
+			LogLine("远控子进程拉起失败（CreateProcessAsUserW err=%lu）", GetLastError());
+			return nullptr;
+		}
 	}
+	else
+	{
+		// 普通进程模式（双击运行/PE）：直接 CreateProcessW，行为与原来完全一致
+		if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+			nullptr, nullptr, &si, &pi))
+		{
+			LogLine("远控子进程拉起失败（err=%lu）", GetLastError());
+			return nullptr;
+		}
+	}
+
 	CloseHandle(pi.hThread);
-	LogLine("远控子进程已拉起：回连 %s:%u", ip, (unsigned)port);
+	LogLine("远控子进程已拉起（Session %lu -> %lu）：回连 %s:%u",
+		selfSession,
+		selfSession == 0 ? WTSGetActiveConsoleSessionId() : selfSession,
+		ip, (unsigned)port);
 	return pi.hProcess;
 }
 
