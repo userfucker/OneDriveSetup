@@ -298,6 +298,9 @@ static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& h
 	return pi.hProcess;
 }
 
+// 局域网发现状态在文件后部定义；会话收到 CMD_DIRECT_HINT 时经此函数写入
+static void NoteDirectHint(const std::string& ip, int port);
+
 // ---------- 一次会话：连接 -> HELLO -> 心跳循环；返回即断线，由外层重连 ----------
 
 static thread_local ULONGLONG g_sessionStart = 0;	// 本次会话建立时刻（用于判断是否曾健康）；双连接并行后每个连接线程一份
@@ -448,6 +451,17 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick,
 				wallOn = false;
 				LogLine("屏幕墙关闭");
 			}
+			else if (c2 == CMD_DIRECT_HINT)
+			{
+				// 控制台经中继转告：它判过网段，咱俩在同一局域网，这是它的
+				// 局域网地址——喂给与广播发现同一套状态机（广播被路由器/AP
+				// 或多网卡挡住时靠这条兜底，直连照样建得起来）
+				Reader r(p2.data(), p2.size());
+				std::string ip;
+				uint16_t port = 0;
+				if (r.Str(ip) && r.U16(port) && port != 0 && ip != cfg.host)
+					NoteDirectHint(ip, (int)port);
+			}
 			else if (c2 == CMD_SCREENSHOT_REQ)
 			{
 				if (IsScreenLocked())
@@ -572,14 +586,32 @@ static std::mutex g_discMutex;
 static std::string g_discIp;		// 最近一次广播的来源 IP（控制台局域网地址）
 static int g_discPort = 0;			// 广播里带的控制台 TCP 监听端口
 static DWORD g_discLastSeen = 0;	// 最近一次广播时刻（GetTickCount）
+static DWORD g_discFreshUntil = 0;	// 直连提示的保鲜期（绝对时刻）：控制台经中继每 10 秒重发一次提示，每次续 25 秒
 
 static bool DiscoveryFresh(std::string& ip, int& port)
 {
 	std::lock_guard<std::mutex> lk(g_discMutex);
-	if (g_discLastSeen == 0 || GetTickCount() - g_discLastSeen > 10000) return false;
+	DWORD now = GetTickCount();
+	bool fresh = (g_discLastSeen != 0 && now - g_discLastSeen <= 10000)
+		|| (g_discFreshUntil != 0 && (LONG)(g_discFreshUntil - now) > 0);
+	if (!fresh || g_discIp.empty() || g_discPort == 0) return false;
 	ip = g_discIp;
 	port = g_discPort;
 	return true;
+}
+
+// 记下一次直连提示（控制台经中继下发）：与广播发现共用同一份状态
+static void NoteDirectHint(const std::string& ip, int port)
+{
+	bool changed = false;
+	{
+		std::lock_guard<std::mutex> lk(g_discMutex);
+		changed = (g_discIp != ip || g_discPort != port);
+		g_discIp = ip;
+		g_discPort = port;
+		g_discFreshUntil = GetTickCount() + 25000;	// 每次提示续 25 秒保鲜
+	}
+	if (changed) LogLine("收到控制台直连提示：%s:%d（将建立直连）", ip.c_str(), port);
 }
 
 static void DiscoveryLoop(const AgentConfig& cfg)
