@@ -18,7 +18,7 @@ struct DiskInfo
 struct HwInfo
 {
 	std::wstring hostname;
-	std::string lanIp;				// 连接建立后由网络层回填（getsockname 的本地地址）
+	std::string lanIp;				// 已弃用：局域网 IP 改由网络层在每条连接上现算（getsockname）并直接写进 HELLO
 	std::wstring cpu;
 	uint32_t memMB = 0;
 	std::wstring mbVendor;
