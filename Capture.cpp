@@ -477,6 +477,32 @@ bool IsScreenLocked()
 	return locked;
 }
 
+int SyncThreadDesktop()
+{
+	thread_local HDESK heldDesk = nullptr;	// 本线程已切入并持有的输入桌面句柄
+	thread_local wchar_t heldName[128] = {};
+	HDESK input = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+	if (!input) return -1;
+	wchar_t name[128] = {};
+	DWORD needed = 0;
+	if (!GetUserObjectInformationW(input, UOI_NAME, name, sizeof(name), &needed))
+		name[0] = 0;
+	if (heldDesk && wcscmp(name, heldName) == 0)
+	{
+		CloseDesktop(input);	// 已经在这个桌面上
+		return 0;
+	}
+	if (!SetThreadDesktop(input))
+	{
+		CloseDesktop(input);
+		return -1;	// 多半是普通用户进 Winlogon 桌面被拒
+	}
+	if (heldDesk) CloseDesktop(heldDesk);
+	heldDesk = input;
+	wcscpy_s(heldName, name);
+	return 1;
+}
+
 bool DxgiCaptureDead()
 {
 	return g_dxgiDead;
