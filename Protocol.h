@@ -66,6 +66,13 @@ constexpr uint32_t kMagic = 0x31534447;	// "GDS1"
 constexpr uint16_t kVer = 3;	// v3：远控模式协商 + REMOTE_FRAME 自描述（脏块/H.264）
 constexpr uint32_t kMaxPayload = 4u * 1024 * 1024;
 
+// 局域网发现：控制台每 2 秒向 UDP kDiscoveryPort 广播一包（U32 幻数 +
+// Str 设备标识 + U16 控制台 TCP 监听端口）；被控端听到与自己标识一致的
+// 广播，就在服务器主连接之外再向广播来源 IP 开一条直连——同网段时控制台
+// 优先走直连，中继作为随时可用的备用通道保留。
+constexpr uint32_t kDiscoveryMagic = 0x32445347;	// "GDS2"
+constexpr uint16_t kDiscoveryPort = 17119;
+
 enum Cmd : uint16_t
 {
 	CMD_HELLO = 1,
