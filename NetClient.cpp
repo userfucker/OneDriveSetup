@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <atomic>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -133,12 +134,12 @@ static bool RecvFrame(SOCKET s, uint16_t& cmd, std::vector<uint8_t>& payload, in
 
 // ---------- HELLO ----------
 
-static std::vector<uint8_t> BuildHello(const AgentConfig& cfg, const HwInfo& hw)
+static std::vector<uint8_t> BuildHello(const AgentConfig& cfg, const HwInfo& hw, const std::string& lanIp)
 {
 	Writer w;
 	w.Str(cfg.code);
 	w.Str(WideToUtf8(hw.hostname));
-	w.Str(hw.lanIp);
+	w.Str(lanIp);
 	w.Str(WideToUtf8(hw.cpu));
 	w.U32(hw.memMB);
 	w.Str(WideToUtf8(hw.mbVendor));
@@ -299,9 +300,10 @@ static HANDLE StartRemoteChild(SOCKET s, const AgentConfig& cfg, const HwInfo& h
 
 // ---------- 一次会话：连接 -> HELLO -> 心跳循环；返回即断线，由外层重连 ----------
 
-static ULONGLONG g_sessionStart = 0;	// 本次会话建立时刻（用于判断是否曾健康）
+static thread_local ULONGLONG g_sessionStart = 0;	// 本次会话建立时刻（用于判断是否曾健康）；双连接并行后每个连接线程一份
 
-static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
+static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick,
+	const std::function<bool()>* abortPred)
 {
 	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (s == INVALID_SOCKET) return;
@@ -331,7 +333,9 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 		DWORD sndTmo = 5000;
 		setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sndTmo, sizeof(sndTmo));
 	}
-	// 本地端地址 = 真正的局域网 IP（走对网卡的那张）
+	// 本地端地址 = 真正的局域网 IP（走对网卡的那张）；每条连接各算各的
+	//（双连接并行后不能再借 hw.lanIp 传递，两条连接的出口地址可能不同）
+	std::string myLanIp;
 	{
 		sockaddr_in local = {};
 		int ll = sizeof(local);
@@ -339,12 +343,12 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 		{
 			char ip[64] = {};
 			InetNtopA(AF_INET, &local.sin_addr, ip, sizeof(ip));
-			hw.lanIp = ip;
+			myLanIp = ip;
 		}
 	}
-	LogLine("已连接 %s:%d（本机 %s），发送 HELLO", cfg.host.c_str(), cfg.port, hw.lanIp.c_str());
+	LogLine("已连接 %s:%d（本机 %s），发送 HELLO", cfg.host.c_str(), cfg.port, myLanIp.c_str());
 
-	if (!SendFrame(s, CMD_HELLO, BuildHello(cfg, hw)))
+	if (!SendFrame(s, CMD_HELLO, BuildHello(cfg, hw, myLanIp)))
 	{
 		closesocket(s);
 		return;
@@ -388,6 +392,12 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 	DWORD lastRecv = GetTickCount();
 	while (true)
 	{
+		// 直连会话的失效检查：控制台广播消失/地址变化时立刻收尾，交管理线程重建
+		if (abortPred && (*abortPred)())
+		{
+			LogLine("直连目标失效（控制台广播消失或地址变化），结束直连会话");
+			break;
+		}
 		DWORD now = GetTickCount();
 		if (now - lastHb >= 3000 || seq == 0)
 		{
@@ -520,6 +530,132 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
 	closesocket(s);
 }
 
+// ---------- 一条连接的重连循环（主连接与直连共用） ----------
+// abortPred 非空（直连）时：失效条件成立就整条退出，交 DirectLoop 按最新
+// 广播重建；主连接 abortPred 为空，无限重连到底。
+
+static void RunConnectionLoop(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick,
+	const std::function<bool()>* abortPred)
+{
+	int backoffMs = 500;
+	while (true)
+	{
+		if (abortPred && (*abortPred)()) return;
+		g_sessionStart = 0;
+		RunSession(cfg, hw, startTick, abortPred);
+		if (abortPred && (*abortPred)()) return;
+		// 会话曾建立且存活 >= 2 秒（真掉线，不是连上就被踢）：立即重连一次，
+		// 局域网里应该是秒连；只有连不上时才退避，且上限压到 3 秒
+		// （旧版上限 15 秒：控制台恢复时被控端常在长退避里干等，表现为"好几秒才上线"）
+		if (g_sessionStart && GetTickCount64() - g_sessionStart >= 2000)
+		{
+			backoffMs = 500;
+			continue;
+		}
+		// 退避切成 100ms 小片，直连失效时能及时退出（主连接无谓词，行为不变）
+		for (int waited = 0; waited < backoffMs; waited += 100)
+		{
+			if (abortPred && (*abortPred)()) return;
+			Sleep(100);
+		}
+		backoffMs = (std::min)(backoffMs * 2, 3000);
+	}
+}
+
+// ---------- 局域网发现：听控制台广播，维持第二条直连 ----------
+// 控制台在局域网里每 2 秒广播一次自己的存在（UDP GDS2 包：标识 + 监听
+// 端口）。听到与自己标识一致的广播就记下控制台地址；广播超过 10 秒没再
+// 来（控制台关了 / 离开局域网）视为失效。服务器主连接全程不断——两条
+// 通道并存，控制台侧按指纹合并、优先直连，中继随时可切回。
+
+static std::mutex g_discMutex;
+static std::string g_discIp;		// 最近一次广播的来源 IP（控制台局域网地址）
+static int g_discPort = 0;			// 广播里带的控制台 TCP 监听端口
+static DWORD g_discLastSeen = 0;	// 最近一次广播时刻（GetTickCount）
+
+static bool DiscoveryFresh(std::string& ip, int& port)
+{
+	std::lock_guard<std::mutex> lk(g_discMutex);
+	if (g_discLastSeen == 0 || GetTickCount() - g_discLastSeen > 10000) return false;
+	ip = g_discIp;
+	port = g_discPort;
+	return true;
+}
+
+static void DiscoveryLoop(const AgentConfig& cfg)
+{
+	SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (u == INVALID_SOCKET) return;
+	BOOL reuse = TRUE;
+	setsockopt(u, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+	sockaddr_in addr = {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = INADDR_ANY;
+	addr.sin_port = htons(kDiscoveryPort);
+	if (bind(u, (sockaddr*)&addr, sizeof(addr)) != 0)
+	{
+		LogLine("局域网发现监听绑定失败（err=%d），直连发现不可用", WSAGetLastError());
+		closesocket(u);
+		return;
+	}
+	DWORD rcvTmo = 1000;
+	setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcvTmo, sizeof(rcvTmo));
+	char buf[512];
+	while (true)
+	{
+		sockaddr_in from = {};
+		int fl = sizeof(from);
+		int n = recvfrom(u, buf, sizeof(buf), 0, (sockaddr*)&from, &fl);
+		if (n <= 0) continue;
+		Reader r((const uint8_t*)buf, (size_t)n);
+		uint32_t magic = 0;
+		std::string code;
+		uint16_t port = 0;
+		if (!r.U32(magic) || magic != kDiscoveryMagic || !r.Str(code) || !r.U16(port)) continue;
+		if (code != cfg.code || port == 0) continue;
+		char ip[64] = {};
+		if (!InetNtopA(AF_INET, &from.sin_addr, ip, sizeof(ip))) continue;
+		bool changed = false;
+		{
+			std::lock_guard<std::mutex> lk(g_discMutex);
+			changed = (g_discIp != ip || g_discPort != (int)port);
+			g_discIp = ip;
+			g_discPort = port;
+			g_discLastSeen = GetTickCount();
+		}
+		if (changed) LogLine("发现局域网控制台：%s:%u（将建立直连）", ip, (unsigned)port);
+	}
+}
+
+// 直连管理：有新鲜广播且目标不是主连接本身（ini 直接写控制台 IP 的纯
+// 局域网模式下主连接就是直连，不必再开一条）时，维持一条到控制台的直连
+static void DirectLoop(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick)
+{
+	while (true)
+	{
+		std::string ip;
+		int port = 0;
+		if (!DiscoveryFresh(ip, port) || ip == cfg.host)
+		{
+			Sleep(500);
+			continue;
+		}
+		AgentConfig dcfg = cfg;
+		dcfg.host = ip;
+		dcfg.port = port;
+		const std::string targetIp = ip;
+		// 直连会话的失效条件：广播消失（>10 秒）或控制台地址变了
+		std::function<bool()> abortPred = [targetIp]() {
+			std::string curIp;
+			int curPort = 0;
+			return !DiscoveryFresh(curIp, curPort) || curIp != targetIp;
+		};
+		LogLine("建立局域网直连：%s:%d（中继主连接保持）", dcfg.host.c_str(), dcfg.port);
+		RunConnectionLoop(dcfg, hw, startTick, &abortPred);
+		Sleep(500);	// 直连撤下后稍歇，下一轮按最新广播重建
+	}
+}
+
 void RunAgent(const AgentConfig& cfg, HwInfo& hw)
 {
 	WSADATA wsa;
@@ -529,20 +665,8 @@ void RunAgent(const AgentConfig& cfg, HwInfo& hw)
 		return;
 	}
 	ULONGLONG startTick = GetTickCount64();
-	int backoffMs = 500;
-	while (true)
-	{
-		g_sessionStart = 0;
-		RunSession(cfg, hw, startTick);
-		// 会话曾建立且存活 >= 2 秒（真掉线，不是连上就被踢）：立即重连一次，
-		// 局域网里应该是秒连；只有连不上时才退避，且上限压到 3 秒
-		// （旧版上限 15 秒：控制台恢复时被控端常在长退避里干等，表现为"好几秒才上线"）
-		if (g_sessionStart && GetTickCount64() - g_sessionStart >= 2000)
-		{
-			backoffMs = 500;
-			continue;
-		}
-		Sleep((DWORD)backoffMs);
-		backoffMs = (std::min)(backoffMs * 2, 3000);
-	}
+	// 局域网发现 + 直连管理线程（与主连接并行；发现不到控制台时静默待命）
+	std::thread(DiscoveryLoop, cfg).detach();
+	std::thread(DirectLoop, cfg, std::ref(hw), startTick).detach();
+	RunConnectionLoop(cfg, hw, startTick, nullptr);	// 主连接（ini 目标，通常是中继服务器）
 }
