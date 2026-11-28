@@ -185,6 +185,15 @@ static bool CaptureWithWatchdog(int width, int quality, bool withCursor,
 	auto res = std::make_shared<CapRes>();
 	g_captureBusy = true;
 	std::thread([res, width, quality, withCursor] {
+		// 抓帧线程先跟到当前输入桌面（锁屏时是 Winlogon 桌面）；切不过去
+		// （普通用户无权进锁屏桌面）又确实在锁屏，就放弃本帧——调用方会
+		// 改发纯锁屏标记帧。SYSTEM 身份运行时能切过去，锁屏画面照常抓。
+		if (SyncThreadDesktop() < 0 && IsScreenLocked())
+		{
+			res->done = true;
+			g_captureBusy = false;
+			return;
+		}
 		std::vector<uint8_t> j;
 		int w = 0, h = 0;
 		if (CaptureScreenJpeg(width, quality, withCursor, j, w, h))
@@ -211,12 +220,14 @@ static bool CaptureWithWatchdog(int width, int quality, bool withCursor,
 // 组一帧图像帧 payload：u8 flags（bit0 = 锁屏）+ u16 w + u16 h + u32 jpeg_len + jpeg
 static std::vector<uint8_t> BuildImageFrame(bool locked, int w, int h, const std::vector<uint8_t>& jpeg)
 {
+	// locked 只是 flags bit0 的状态标记，图像照常带上（锁屏画面也是真
+	// 画面）；只有 jpeg 为空时才是纯标记帧
 	Writer fw;
 	fw.U8(locked ? 1 : 0);
 	fw.U16((uint16_t)w);
 	fw.U16((uint16_t)h);
-	fw.U32(locked ? 0u : (uint32_t)jpeg.size());
-	if (!locked && !jpeg.empty()) fw.Raw(jpeg.data(), jpeg.size());
+	fw.U32((uint32_t)jpeg.size());
+	if (!jpeg.empty()) fw.Raw(jpeg.data(), jpeg.size());
 	return fw.b;
 }
 
@@ -464,23 +475,22 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick,
 			}
 			else if (c2 == CMD_SCREENSHOT_REQ)
 			{
-				if (IsScreenLocked())
+				std::vector<uint8_t> jpeg;
+				int w = 0, h = 0;
+				if (CaptureWithWatchdog(0, 70, true, jpeg, w, h, "全屏截图"))
 				{
+					bool locked = IsScreenLocked();
+					if (!SendFrame(s, CMD_SCREENSHOT, BuildImageFrame(locked, w, h, jpeg))) break;
+					LogLine("全屏截图已发送：%dx%d，%u KB%s", w, h, (unsigned)(jpeg.size() / 1024), locked ? "（锁屏画面）" : "");
+				}
+				else if (IsScreenLocked())
+				{
+					// 抓不到图（多为普通用户无权进锁屏桌面）：回纯锁屏标记
 					int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
 					if (!SendFrame(s, CMD_SCREENSHOT, BuildImageFrame(true, sw, sh, {}))) break;
-					LogLine("全屏截图：锁屏中，已回锁屏标记");
+					LogLine("全屏截图：锁屏中且无权抓取，已回锁屏标记");
 				}
-				else
-				{
-					std::vector<uint8_t> jpeg;
-					int w = 0, h = 0;
-					if (CaptureWithWatchdog(0, 70, true, jpeg, w, h, "全屏截图"))
-					{
-						if (!SendFrame(s, CMD_SCREENSHOT, BuildImageFrame(false, w, h, jpeg))) break;
-						LogLine("全屏截图已发送：%dx%d，%u KB", w, h, (unsigned)(jpeg.size() / 1024));
-					}
-					else LogLine("全屏截图抓取失败");
-				}
+				else LogLine("全屏截图抓取失败");
 			}
 			else if (c2 == CMD_REMOTE_START)
 			{
@@ -513,23 +523,21 @@ static void RunSession(const AgentConfig& cfg, HwInfo& hw, ULONGLONG startTick,
 			}
 		}
 		// 屏幕墙帧：到间隔就抓一帧推过去（抓屏+编码约几十 ms，不影响 3 秒心跳）；
-		// 锁屏时不抓图，只推锁屏标记帧，控制台据此显示"锁屏"
+		// 锁屏时照常抓（SYSTEM 身份能进锁屏桌面），帧带锁屏标记，控制台
+		// 显示画面加"锁屏"角标；实在抓不到（无权进锁屏桌面）才发纯标记帧
 		if (wallOn && GetTickCount() - lastWall >= wallIntervalMs)
 		{
 			lastWall = GetTickCount();
-			if (IsScreenLocked())
+			std::vector<uint8_t> jpeg;
+			int w = 0, h = 0;
+			if (CaptureWithWatchdog(wallWidth, 55, true, jpeg, w, h, "屏幕墙"))
+			{
+				if (!SendFrame(s, CMD_WALL_FRAME, BuildImageFrame(IsScreenLocked(), w, h, jpeg))) break;
+			}
+			else if (IsScreenLocked())
 			{
 				int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
 				if (!SendFrame(s, CMD_WALL_FRAME, BuildImageFrame(true, sw, sh, {}))) break;
-			}
-			else
-			{
-				std::vector<uint8_t> jpeg;
-				int w = 0, h = 0;
-				if (CaptureWithWatchdog(wallWidth, 55, true, jpeg, w, h, "屏幕墙"))
-				{
-					if (!SendFrame(s, CMD_WALL_FRAME, BuildImageFrame(false, w, h, jpeg))) break;
-				}
 			}
 		}
 		// 12 秒没收到任何帧（含心跳 ACK）= 死连接（对端崩溃/网络断），断开走重连
