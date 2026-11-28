@@ -111,6 +111,7 @@ enum Cmd : uint16_t
 	CMD_CONSOLE_HELLO = 23,
 	CMD_FWD = 24,
 	CMD_PEER_OFFLINE = 25,
+	CMD_DIRECT_HINT = 26,	// 控制台经中继告知被控端"咱俩在同一局域网，直连我"（Str 控制台局域网 IP + U16 端口）
 };
 
 #pragma pack(push, 1)
