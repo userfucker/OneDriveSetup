@@ -390,9 +390,6 @@ int main(int argc, char** argv)
     }
     CloseServiceHandle(testScm);
 
-    // 注册关闭事件（点×/Ctrl+C 时卸载服务）
-    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
-
     wprintf(L"正在安装服务...\n");
     if (!InstallSvc())
     {
@@ -400,13 +397,7 @@ int main(int argc, char** argv)
         getwchar();
         return 1;
     }
-    wprintf(L"服务已以 SYSTEM 权限在后台运行。\n");
-    wprintf(L"关闭此窗口或按 Ctrl+C 可停止并卸载服务。\n");
-
-    while (true)
-    {
-        Sleep(1000);
-    }
-
-    return 0;
+    wprintf(L"服务已安装并启动，程序退出。\n");
+    Sleep(1000);  // 留 1 秒让用户看到提示
+    return 0;     // 直接退出，服务在后台独立运行
 }
